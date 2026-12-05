@@ -3055,9 +3055,20 @@ class EngineService:
         return {key: plan[key] for key in ("status", "reason", "release_ms", "subject_x")}
 
     @staticmethod
+    def _portrait_subject_centers(plan):
+        from .adapters.shooter_framing import subject_centers
+
+        width = plan["width"]
+        subject = plan["release_index"], {}, plan["subject_x"]*width
+        points = plan.get("outbound_points") if plan.get("outbound_scan_x") == plan["subject_x"] else None
+        return subject_centers(plan["base"], width, plan["height"], plan["goal_index"], subject,
+                               rim_x=plan["rim_x"], ball_points=plan.get("ball_points", ()),
+                               people=plan.get("people", ()), outbound_points=points)
+
+    @staticmethod
     def _read_portrait_trial(path, candidate):
         from .adapters.shooter_framing import (
-            PAN_VERSION, rim_anchor, steady_ball_centers, subject_centers,
+            PAN_VERSION, rim_anchor, steady_ball_centers,
         )
 
         plan = json.loads(path.read_text(encoding="utf-8"))
@@ -3068,15 +3079,46 @@ class EngineService:
         # Rebuild only the camera move when opening curves from the old trial.
         base, width, height, goal = (plan[key] for key in ("base", "width", "height", "goal_index"))
         hint = plan.get("rim_x", (candidate.get("rim") or {}).get("x"))
-        rim_x = rim_anchor(base, width, goal, hint)
+        plan["rim_x"] = rim_anchor(base, width, goal, hint)
         if plan["status"] in {"auto", "manual"}:
-            subject = plan["release_index"], {}, plan["subject_x"] * width
-            centers = subject_centers(base, width, height, goal, subject, rim_x=rim_x,
-                                      ball_points=plan.get("ball_points", ()), people=plan.get("people", ()))
+            centers = EngineService._portrait_subject_centers(plan)
         else:
-            centers = steady_ball_centers(base, width, height, goal, rim_x=rim_x)
-        plan.update(pan_version=PAN_VERSION, rim_x=rim_x, centers=centers)
+            centers = steady_ball_centers(base, width, height, goal, rim_x=plan["rim_x"])
+        plan.update(pan_version=PAN_VERSION, centers=centers)
         return plan, True
+
+    def _rescan_portrait_flight(self, source, candidate, plan):
+        from basketball_highlight.runtime_errors import DetectorRuntimeUnavailable
+        from .adapters.portrait import PortraitTracker, _crop_size
+        from .adapters.shooter_framing import LONG_SHOT_SPAN, _outbound_flight
+
+        subject_x = plan.get("subject_x")
+        points = plan.get("ball_points")
+        if plan["status"] not in {"auto", "manual"} or subject_x is None or not points:
+            return False
+        if plan.get("outbound_scan_x") == subject_x:
+            return False
+        width, height, goal = plan["width"], plan["height"], plan["goal_index"]
+        crop_width, _ = _crop_size(width, height)
+        shooter_x, rim_x = subject_x*width, plan["rim_x"]
+        if abs(shooter_x-rim_x) < LONG_SHOT_SPAN*crop_width:
+            return False
+        if _outbound_flight(points, goal, shooter_x, rim_x, crop_width):
+            return False
+
+        try:
+            root = Path(os.environ.get("BHE_RUNTIME_ROOT") or Path(__file__).resolve().parents[3])
+            tracker = self._shooter_tracker or PortraitTracker(root / "models" / "bball_model.pt")
+            rim_y = plan.get("rim_y") or (candidate.get("rim") or {}).get("y")
+            rescanned = tracker.rescan_outbound_ball(source, plan, rim_y, check_cancelled)
+        except (OSError, DetectorRuntimeUnavailable) as exc:
+            log_diagnostic(f"portrait optional flight rescan failed: {type(exc).__name__}")
+            return False
+        flight = _outbound_flight(rescanned, goal, shooter_x, rim_x, crop_width)
+        plan.update(outbound_scan_x=subject_x, outbound_points=rescanned if flight else None)
+        if flight:
+            plan["centers"] = self._portrait_subject_centers(plan)
+        return True
 
     def portrait_trial_prepare(self, payload):
         from .adapters.portrait import PortraitTracker, SAMPLE_FPS
@@ -3085,7 +3127,10 @@ class EngineService:
         path = self._portrait_trial_path(store, candidate, source)
         if path.is_file():
             plan, upgraded = self._read_portrait_trial(path, candidate)
-            if upgraded:
+            rescanned = self._rescan_portrait_flight(source, candidate, plan)
+            if rescanned and path != self._portrait_trial_path(store, candidate, source):
+                raise ProtocolError("VIDEO_SOURCE_CHANGED", "视频已变化，请重新准备")
+            if upgraded or rescanned:
                 self._write_portrait_trial(path, plan)
             return self._portrait_trial_summary(plan)
         root = Path(os.environ.get("BHE_RUNTIME_ROOT") or Path(__file__).resolve().parents[3])
@@ -3098,6 +3143,7 @@ class EngineService:
         plan.update(start_ms=candidate["review_start_ms"], end_ms=candidate["review_end_ms"],
                     event_ms=candidate["event_time_ms"])
         plan["release_ms"] = min(plan["end_ms"]-1, plan["start_ms"]+plan["release_index"]*(1000//SAMPLE_FPS))
+        self._rescan_portrait_flight(source, candidate, plan)
         if path != self._portrait_trial_path(store, candidate, source):
             raise ProtocolError("VIDEO_SOURCE_CHANGED", "视频已变化，请重新准备")
         self._write_portrait_trial(path, plan)
@@ -3186,7 +3232,7 @@ class EngineService:
 
     def portrait_trial_decide(self, payload):
         from .adapters.portrait import SAMPLE_FPS
-        from .adapters.shooter_framing import aim_at_point, steady_ball_centers, subject_centers
+        from .adapters.shooter_framing import aim_at_point, steady_ball_centers
 
         store,candidate,source = self._portrait_trial_inputs(payload)
         path = self._portrait_trial_path(store,candidate,source)
@@ -3205,10 +3251,11 @@ class EngineService:
                 raise ProtocolError("INVALID_REQUEST", "请在片段内的出手画面点选球员")
             index = min(len(plan["base"])-1, round((ms-plan["start_ms"])*SAMPLE_FPS/1000))
             subject = aim_at_point(plan["people"],index,x*plan["width"],y*plan["height"])
-            centers = subject_centers(base, width, height, goal, subject, rim_x=rim_x,
-                                      ball_points=plan.get("ball_points", ()), people=plan["people"])
-            plan.update(status="manual",centers=centers,release_index=index,release_ms=ms,
-                        subject_x=subject[2]/plan["width"])
+            plan.update(status="manual", release_index=index, release_ms=ms, subject_x=subject[2]/width)
+            plan["centers"] = self._portrait_subject_centers(plan)
+            rescanned = self._rescan_portrait_flight(source, candidate, plan)
+            if rescanned and path != self._portrait_trial_path(store, candidate, source):
+                raise ProtocolError("VIDEO_SOURCE_CHANGED", "视频已变化，请重新准备")
         else:
             raise ProtocolError("INVALID_REQUEST", "构图选择无效")
         self._write_portrait_trial(path,plan)

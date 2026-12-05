@@ -4,10 +4,11 @@
 
 面向 Windows 的本地篮球集锦工具。导入固定机位、单篮筐的比赛录像，自动找出候选进球，人工复核、补漏后按球员或标签导出 MP4。
 
-**[下载 0.3.0 Windows x64 安装包](https://github.com/lten44/DaguaBC/releases/download/v0.3.0/DaguaBC-0.3.0-Windows-x64-Setup.exe)** · [发行说明、源码与校验值](https://github.com/lten44/DaguaBC/releases/tag/v0.3.0)
+**[下载 0.3.1 Windows x64 安装包](https://github.com/lten44/DaguaBC/releases/download/v0.3.1/DaguaBC-0.3.1-Windows-x64-Setup.exe)** · [发行说明、源码与校验值](https://github.com/lten44/DaguaBC/releases/tag/v0.3.1)
 
 ## DaguaBC 在 BHE 基础上做了什么
 
+- **0.3.1 改进远投竖屏运镜。** 竖屏人物居中在远投出手后根据飞行轨迹把篮球保持在画面水平中央，入筐后平滑停在篮筐。远投轨迹不足时，补扫原片从出手点到篮筐的区域，补齐左侧远投等镜头的出手段。
 - **0.3.0 新增竖屏人物居中与轻运镜。** 9:16 竖屏跟球吸收自 BHE v0.1.16。DaguaBC 增加了以出手人为中心的构图，出手后随球轻移向篮筐，入网后稳住。能确认接球后连续持球推进时，镜头会提前把接球人纳入画面。导出前可以预览并手动点选出手人，也可以让单条片段沿用跟球。[BHE v0.1.16](https://github.com/fly7632785/basketball-highlight-editor/releases/tag/v0.1.16)
 - **复核、补漏与去重。** 原视频时间轴可以放大，点击标记会定位到对应候选。切换审核筛选时保留播放位置。重分析尽量保留人工审核、手动补漏和球员标签。对同一视频内时间靠近且范围重叠的重复候选做合并，自动排除的重复镜头也会归组。
 - **篮筐标定和进球复核。** 机位或篮筐中途偏移，可在视频指定时刻新增标定并重跑该段。在上游检测的基础上结合连续下落、球筐位置和篮网响应，复核部分偏侧出网和证据不足的候选。

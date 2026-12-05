@@ -152,12 +152,13 @@ def aim_at_point(people, frame, x, y):
 
 
 # Horizontal distances and speed are measured in portrait crop widths.
-PAN_VERSION = 5
+PAN_VERSION = 7
 STATIC_SPAN = .62
 SHOOTER_DEAD_ZONE = .10
 GENTLE_TRAVEL = .24
 PAN_SPEED = .75
 SHOOTER_PAN_RAMP = .24
+LONG_SHOT_SPAN = .85
 
 
 def rim_anchor(base, width, goal_index, hint):
@@ -248,6 +249,74 @@ def _steady_path(count, width, height, goal_index, release, shooter_x, rim_x, *,
     return path.tolist()
 
 
+def outbound_window(goal, count):
+    return max(0, goal-18), min(count, goal+4)
+
+
+def _outbound_flight(ball_points, goal, shooter_x, rim_x, crop_width):
+    """Find a series of airborne points advancing from the shooter toward the rim."""
+    span = rim_x-shooter_x
+    chains = []
+    for i in range(*outbound_window(goal, len(ball_points))):
+        current = []
+        for x, y in ball_points[i]:
+            progress = (x-shooter_x)/span
+            if not .12 <= progress <= 1.02:
+                continue
+            point = (i, x, y, progress)
+            previous = [
+                chain for chain in chains if 1 <= i-chain[-1][0] <= 8
+                and .032 <= (progress-chain[-1][3])/(i-chain[-1][0]) <= .175
+                and abs(y-chain[-1][2]) <= .19*crop_width*(i-chain[-1][0])
+            ]
+            best = max(previous, key=lambda chain: (len(chain), -chain[0][3]), default=[])
+            current.append([*best, point])
+        chains.extend(current)
+    supported = []
+    for chain in chains:
+        first, _, first_y, first_progress = chain[0]
+        last, _, last_y, last_progress = chain[-1]
+        if len(chain) < 3 or first_progress > .52 or last_progress < .65 or last_progress-first_progress < .30:
+            continue
+        # A point above the chord supports a shot arc over a flat pass.
+        if any(first_y+(last_y-first_y)*(i-first)/(last-first)-y >= .06*crop_width
+               for i, _, y, _ in chain[1:-1]):
+            supported.append(chain)
+    return max(supported, key=lambda chain: (len(chain), chain[-1][3]-chain[0][3]), default=[])
+
+
+def _follow_outbound_ball(path, ball_points, width, goal, shooter_x, rim_x, crop_width):
+    """Hold the shooter through setup, then center the supported long flight."""
+    if abs(rim_x-shooter_x) < LONG_SHOT_SPAN*crop_width or path[0] == path[-1]:
+        return path
+    flight = _outbound_flight(ball_points[:len(path)], goal, shooter_x, rim_x, crop_width)
+    if not flight:
+        return path
+
+    frames, xs, _, progress = np.asarray(flight).T
+    speeds = np.diff(progress) / np.diff(frames)
+    if len(frames) >= 4 and frames[1]-frames[0] >= 3 and speeds[0] < .55*np.median(speeds[1:3]):
+        # A slow link across missing observations may start before the release.
+        frames, xs, progress, speeds = frames[1:], xs[1:], progress[1:], speeds[1:]
+    launch = max(0., frames[0]-progress[0]/speeds[0])
+    half = crop_width/2
+    stop = float(np.clip(rim_x, half, width-half))
+    # Estimate the missing approach from the event time and the distance
+    # still to cover so an unobserved last stretch cannot snap to the rim.
+    approach = max(1, ceil(abs(stop-xs[-1]) / (.10*crop_width)))
+    arrival = min(len(path)-1, max(goal, int(frames[-1])+approach))
+    anchors = np.r_[launch, frames, arrival] if arrival > frames[-1] else np.r_[launch, frames]
+    low, high = sorted((path[0], stop))
+    centers = np.r_[path[0], np.clip(xs, low, high)]
+    if arrival > frames[-1]:
+        centers = np.r_[centers, stop]
+    raw = np.interp(np.arange(len(path)), anchors, centers)
+    # Centered filtering keeps a steady-speed flight on time and takes the
+    # sharp edges off acceleration and braking without reversing the pan.
+    kernel = np.array([1, 4, 6, 4, 1]) / 16
+    return np.convolve(np.pad(raw, (2, 2), mode="edge"), kernel, mode="valid").tolist()
+
+
 def _possession_points(ball_points, release, shooter_x, crop_width):
     """Trace the ball back through a carry, stopping before a fast pass."""
     last_index, last_x, last_y = release + 1, shooter_x, None
@@ -317,15 +386,19 @@ def _receiver_lead_in(path, width, crop_width, release, shooter_x, ball_points, 
     return path
 
 
-def subject_centers(base, width, height, goal_index, subject, *, rim_x=None, ball_points=(), people=()):
+def subject_centers(base, width, height, goal_index, subject, *, rim_x=None, ball_points=(),
+                    people=(), outbound_points=None):
     """Frame a supported receive and carry, then move from release to the rim."""
     release, _, shooter_x = subject
     target = rim_anchor(base, width, goal_index, rim_x)
     path = _steady_path(len(base), width, height, goal_index, release, shooter_x, target, follow_shooter=True)
-    if not ball_points or not people:
-        return path
     crop_width, _ = _crop_size(width, height)
-    return _receiver_lead_in(path, width, crop_width, release, shooter_x, ball_points, people)
+    flight_points = ball_points if outbound_points is None else outbound_points
+    if flight_points:
+        path = _follow_outbound_ball(path, flight_points, width, goal_index, shooter_x, target, crop_width)
+    if ball_points and people:
+        path = _receiver_lead_in(path, width, crop_width, release, shooter_x, ball_points, people)
+    return path
 
 
 def steady_ball_centers(base, width, height, goal_index, *, rim_x=None):

@@ -471,6 +471,45 @@ class PortraitTracker:
                         timestamp = current
             yield index, frame
 
+    def rescan_outbound_ball(self, source, plan, rim_y, cancel_check=None):
+        """Run the existing detector on the horizontal flight corridor at its own scale."""
+        import cv2
+        from .shooter_framing import outbound_window
+
+        width, height = plan["width"], plan["height"]
+        crop_width, _ = _crop_size(width, height)
+        shooter_x, rim_x = plan["subject_x"]*width, plan["rim_x"]
+        padding = .14*crop_width
+        left = max(0, math.floor(min(shooter_x, rim_x)-padding))
+        right = min(width, math.ceil(max(shooter_x, rim_x)+padding))
+        top, bottom = 0, height
+        if isinstance(rim_y, (int, float)) and 0 < rim_y < height:
+            top = max(0, math.floor(rim_y-.85*crop_width))
+            bottom = min(height, math.ceil(rim_y+.57*crop_width))
+
+        points = [list(row) for row in plan["ball_points"]]
+        first, end = outbound_window(plan["goal_index"], len(points))
+        start = plan["start_ms"]/1000 + first/SAMPLE_FPS
+        capture = cv2.VideoCapture(str(source))
+        try:
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            if not capture.isOpened() or fps <= 0:
+                raise OSError("竖屏跟球源视频读取失败")
+            for offset, frame in self._sample_frames(capture, start, end-first, fps, cancel_check):
+                result = self.model.predict(frame[top:bottom, left:right], device=self.device, conf=.15,
+                                            imgsz=640, rect=False, verbose=False)[0]
+                row = points[first+offset]
+                for box in result.boxes:
+                    bounds = box.xyxy[0].tolist()
+                    if result.names[int(box.cls[0])] in {"ball", "basketball"} and plausible_ball(bounds, width):
+                        x, y = _center(bounds)
+                        point = x+left, y+top
+                        if all(math.dist(point, other) > .15*(bounds[2]-bounds[0]) for other in row):
+                            row.append(point)
+        finally:
+            capture.release()
+        return points
+
     def track(self, candidate: dict, cancel_check=None, progress_callback=None) -> str:
         import cv2
 
@@ -581,6 +620,7 @@ class PortraitTracker:
                     "width": width, "height": height, "goal_index": goal_index,
                     "base": base, "people": shooter_people, "ball_points": ball_points,
                     "reason": reason, "rim_x": rim_x, "pan_version": PAN_VERSION,
+                    "rim_y": (rim[1]+.3*(rim[3]-rim[1])) if rim else None,
                     "status": "auto" if subject else "pending",
                     "release_index": subject[0] if subject else max(0,goal_index-8),
                     "centers": (subject_centers(base, width, height, goal_index, subject, rim_x=rim_x,

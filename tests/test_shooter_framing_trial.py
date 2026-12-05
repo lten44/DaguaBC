@@ -1,4 +1,7 @@
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from basketball_engine.adapters.portrait import _crop_size
 from basketball_engine.adapters.shooter_framing import (
@@ -102,6 +105,49 @@ def test_wide_shot_slows_the_pan_with_room_for_the_rim_at_the_edge():
     assert path[goal:] == [path[goal]] * (len(path)-goal)
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_long_shot_pan_centers_the_ball_then_settles_at_the_rim(direction):
+    width, height, goal, release = 2688, 1512, 32, 24
+    shooter_x, rim_x = 1344-direction*1071, 1344+direction*26
+    baseline = [rim_x] * 52
+    subject = (release, {}, shooter_x)
+    flight = [(19, 224, 415), (20, 348, 337), (22, 560, 254), (23, 650, 238), (25, 804, 265)]
+    ball_points = [[] for _ in baseline]
+    for index, travel, y in flight:
+        ball_points[index].append((shooter_x+direction*travel, y))
+    previous = subject_centers(baseline, width, height, goal, subject, rim_x=rim_x)
+    path = subject_centers(baseline, width, height, goal, subject, rim_x=rim_x, ball_points=ball_points)
+
+    crop_width, _ = _crop_size(width, height)
+    assert abs(previous[23]-ball_points[23][0][0]) > .5*crop_width
+    assert all(abs(path[i]-ball_points[i][0][0]) <= .10*crop_width for i, _, _ in flight)
+    assert path[:16] == previous[:16]
+    assert path[goal+2:] == [rim_x] * (len(path)-goal-2)
+    steps = [direction*(b-a) for a, b in zip(path, path[1:])]
+    assert all(0 <= step < .16*crop_width for step in steps)
+    assert max(abs(b-a) for a, b in zip(steps, steps[1:])) < .065*crop_width
+
+    flat_pass = [[(x, 500) for x, _ in row] for row in ball_points]
+    sparse = [row if i in (19, 25) else [] for i, row in enumerate(ball_points)]
+    for weak_points in (flat_pass, sparse):
+        assert subject_centers(baseline, width, height, goal, subject, rim_x=rim_x,
+                               ball_points=weak_points) == previous
+
+
+def test_long_shot_follows_the_flight_through_a_detection_gap():
+    points = [[] for _ in range(52)]
+    for i, x, y in ((19, 2045, 529), (27, 1557, 405), (28, 1498, 440),
+                    (29, 1436, 486), (30, 1377, 549), (31, 1334, 582)):
+        points[i].append((x, y))
+
+    rim_x = 1367
+    path = subject_centers([rim_x] * len(points), 2688, 1512, 30, (22, {}, 2160),
+                           rim_x=rim_x, ball_points=points)
+    assert abs(path[23] - (2045+1557)/2) < 32
+    assert path[35:] == [rim_x] * (len(points)-35)
+    assert all(a >= b for a, b in zip(path, path[1:]))
+
+
 def test_offscreen_receiver_is_framed_when_the_carry_connects_to_release():
     points = [[] for _ in range(60)]
     people = [[] for _ in points]
@@ -138,3 +184,51 @@ def test_fallback_holds_rim_and_legacy_manual_choice_survives(tmp_path):
     assert upgraded and plan["pan_version"] == PAN_VERSION
     assert (plan["status"], plan["subject_x"], plan["release_ms"]) == ("manual", .62, 3200)
     assert plan["centers"][43:] == [plan["centers"][43]] * (len(baseline)-43)
+
+
+
+def test_prepare_recovers_left_flight_without_changing_saved_shooter(tmp_path, monkeypatch):
+    width, height, goal, release = 2688, 1512, 33, 25
+    shooter_x, rim_x = 332, 1367
+    frames = [[] for _ in range(54)]
+    for i, x, y in ((29, 1178, 385), (30, 1244, 425), (31, 1304, 476), (33, 1370, 586)):
+        frames[i].append((x, y))
+    plan = {
+        "pan_version": PAN_VERSION, "width": width, "height": height, "goal_index": goal,
+        "start_ms": 3000, "status": "manual", "reason": "release",
+        "release_index": release, "release_ms": 5500, "subject_x": shooter_x/width,
+        "rim_x": rim_x, "base": [rim_x] * len(frames), "ball_points": frames,
+    }
+    plan["centers"] = EngineService._portrait_subject_centers(plan)
+    source = tmp_path / "video.mp4"
+    source.touch()
+    candidate = {"id": "shot", "video_id": "video", "review_start_ms": 3000,
+                 "review_end_ms": 8400, "event_time_ms": 6300,
+                 "rim": {"x": rim_x, "y": 557}}
+    store = SimpleNamespace(root=tmp_path)
+    path = EngineService._portrait_trial_path(store, candidate, source)
+    EngineService._write_portrait_trial(path, plan)
+
+    engine = EngineService()
+    monkeypatch.setattr(engine, "_portrait_trial_inputs", lambda _: (store, candidate, source))
+    calls = []
+
+    def rescan(video, cached, rim_y, cancel_check):
+        calls.append((video, rim_y))
+        cancel_check()
+        points = [list(row) for row in cached["ball_points"]]
+        for i, x, y in ((22, 528, 473), (23, 649, 409), (24, 758, 364), (26, 948, 330),
+                        (27, 1031, 335), (28, 1108, 355)):
+            points[i].append((x, y))
+        return points
+
+    engine._shooter_tracker = SimpleNamespace(rescan_outbound_ball=rescan)
+    before = EngineService._portrait_trial_summary(plan)
+    assert engine.portrait_trial_prepare({}) == before
+    assert engine.portrait_trial_prepare({}) == before
+    assert calls == [(source, 557)]
+    refreshed = json.loads(path.read_text(encoding="utf-8"))
+    assert refreshed["ball_points"] == json.loads(json.dumps(frames))
+    assert refreshed["centers"] != plan["centers"]
+    assert abs(refreshed["centers"][26] - 948) < 40
+    assert refreshed["centers"][-1] == rim_x
