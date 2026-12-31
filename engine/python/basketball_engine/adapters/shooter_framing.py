@@ -11,13 +11,29 @@ from .portrait import SAMPLE_FPS, _crop_size
 class PersonDetector:
     """Decode the existing YOLOX Nano COCO model used by the local experiments."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, device="cpu"):
         import onnxruntime as ort
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
-        self.session = ort.InferenceSession(str(path), sess_options=options,
-                                            providers=["CPUExecutionProvider"])
+        if device not in {"cpu", "dml"}:
+            raise ValueError("INVALID_PERSON_DEVICE")
+        cpu = ["CPUExecutionProvider"]
+        if device == "dml" and "DmlExecutionProvider" in ort.get_available_providers():
+            options.inter_op_num_threads = 1
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            try:
+                self.session = ort.InferenceSession(str(path), sess_options=options,
+                                                    providers=["DmlExecutionProvider", *cpu])
+            except Exception as exc:
+                # ORT uses multiple native exception types, depending on driver and version.
+                # If CPU also fails, let it propagate with the original exception as context.
+                self.load_error = type(exc).__name__
+                self.session = ort.InferenceSession(str(path), sess_options=options, providers=cpu)
+        else:
+            self.session = ort.InferenceSession(str(path), sess_options=options, providers=cpu)
         self.input = self.session.get_inputs()[0].name
         grids, strides = [], []
         for stride in (8, 16, 32):
@@ -28,8 +44,14 @@ class PersonDetector:
         self.strides = np.array(strides)[:, None]
 
     def detect(self, frame):
+        return [box for box, _score in self.detect_scored(frame, threshold=.28)]
+
+    def detect_scored(self, frame, *, threshold=.28):
+        """Keep confidence for optional second-stage association in a local game."""
         import cv2
 
+        if not 0 < threshold < 1:
+            raise ValueError("INVALID_PERSON_THRESHOLD")
         height, width = frame.shape[:2]
         scale = min(416 / width, 416 / height)
         small = cv2.resize(frame, (max(1, int(width * scale)), max(1, int(height * scale))))
@@ -37,13 +59,18 @@ class PersonDetector:
         pad[:small.shape[0], :small.shape[1]] = small
         raw = self.session.run(None, {self.input: pad.transpose(2, 0, 1)[None].astype(np.float32)})[0][0]
         confidence = raw[:, 4] * raw[:, 5]
-        mask = (confidence >= .28) & (raw[:, 5:].argmax(axis=1) == 0)
+        mask = (confidence >= threshold) & (raw[:, 5:].argmax(axis=1) == 0)
         points = (raw[mask, :2] + self.grid[mask]) * self.strides[mask] / scale
         sizes = np.exp(raw[mask, 2:4]) * self.strides[mask] / scale
         xywh = np.column_stack((points - sizes / 2, sizes))
-        kept = cv2.dnn.NMSBoxes(xywh.tolist(), confidence[mask].tolist(), .28, .45)
-        return [[float(x), float(y), float(x+w), float(y+h)]
-                for x, y, w, h in xywh[np.asarray(kept, dtype=int).ravel()] if w >= 5 and h >= 12]
+        scores = confidence[mask]
+        kept = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), threshold, .45)
+        result = []
+        for i in np.asarray(kept, dtype=int).ravel():
+            x, y, w, h = xywh[i]
+            if w >= 5 and h >= 12:
+                result.append(([float(x), float(y), float(x+w), float(y+h)], float(scores[i])))
+        return result
 
 
 def center(box):
@@ -152,13 +179,17 @@ def aim_at_point(people, frame, x, y):
 
 
 # Horizontal distances and speed are measured in portrait crop widths.
-PAN_VERSION = 7
+PAN_VERSION = 9
 STATIC_SPAN = .62
 SHOOTER_DEAD_ZONE = .10
 GENTLE_TRAVEL = .24
 PAN_SPEED = .75
 SHOOTER_PAN_RAMP = .24
 LONG_SHOT_SPAN = .85
+# A layup often starts with the shooter outside the crop that the release
+# position implies. This bounds how recent the last sighting must be before
+# it can describe the released shooter.
+OBSERVED_LEAD = 5
 
 
 def rim_anchor(base, width, goal_index, hint):
@@ -180,6 +211,60 @@ def _ease_shooter_pan(position):
     distance = SHOOTER_PAN_RAMP * (ramp**3 - .5*ramp**4)
     first_half = (distance + np.maximum(0, edge-SHOOTER_PAN_RAMP)) / (1-SHOOTER_PAN_RAMP)
     return np.where(position <= .5, first_half, 1-first_half)
+
+
+def opening_settle(path, observations, width, height, release, shooter_x):
+    """Hold the shooter from the first trustworthy sighting instead of starting late.
+
+    ``observations`` are the followed shooter centers indexed by sample. A
+    layup commonly begins with the player inside the source frame but outside
+    the crop the release position implies. When the evidence reaches back far
+    enough, ease the crop onto the player over the opening and let it join the
+    planned release framing; when the player is already in frame, leave the
+    planned path untouched.
+    """
+    if not observations or len(path) < 2:
+        return path
+    crop_width, _ = _crop_size(width, height)
+    half = crop_width / 2
+
+    def clamp(center):
+        return max(half, min(width-half, center))
+
+    known = sorted((index, x) for index, x in observations.items()
+                   if 0 <= index < len(path) and isfinite(x))
+    # One sighting cannot describe where the player was standing.
+    if len(known) < 2:
+        return path
+    # Only the run that reaches the release frame describes this shooter.
+    if release - known[-1][0] > OBSERVED_LEAD:
+        return path
+    first = known[0][0]
+    if release - first < SAMPLE_FPS // 4:
+        return path
+    entry = clamp(known[0][1])
+    # Only a player who genuinely falls outside the planned opening crop needs
+    # an opening settle; an in-frame player keeps the planned path verbatim.
+    if abs(known[0][1] - path[0]) <= half:
+        return path
+    frames = [index for index, _ in known]
+    settled = [clamp(x) for _, x in known]
+    # Open on the first sighting, then ease from there onto the planned release
+    # framing. Never touch the release sample: the planned release framing
+    # keeps the shooter where it put them.
+    duration = max(4, ceil(abs(entry - path[0]) * SAMPLE_FPS / (PAN_SPEED * crop_width)))
+    end = min(first + duration, release)
+    if end <= first:
+        return path
+    centers = list(path)
+    # Frames before the first sighting simply hold that sighting.
+    for index in range(first + 1):
+        centers[index] = entry
+    for index in range(first + 1, end):
+        seen = float(np.interp(index, frames, settled))
+        weight = (index - first) / (end - first)
+        centers[index] = clamp(seen + (path[index] - seen) * weight)
+    return centers
 
 
 def _steady_path(count, width, height, goal_index, release, shooter_x, rim_x, *, follow_shooter=False):
@@ -389,9 +474,13 @@ def _receiver_lead_in(path, width, crop_width, release, shooter_x, ball_points, 
 def subject_centers(base, width, height, goal_index, subject, *, rim_x=None, ball_points=(),
                     people=(), outbound_points=None):
     """Frame a supported receive and carry, then move from release to the rim."""
-    release, _, shooter_x = subject
+    release, observations, shooter_x = subject
     target = rim_anchor(base, width, goal_index, rim_x)
     path = _steady_path(len(base), width, height, goal_index, release, shooter_x, target, follow_shooter=True)
+    # A layup can begin with the player already outside that opening crop.
+    # Settle onto the followed player before the release rather than jumping
+    # away from it, then keep the planned release-to-rim move untouched.
+    path = opening_settle(path, observations, width, height, release, shooter_x)
     crop_width, _ = _crop_size(width, height)
     flight_points = ball_points if outbound_points is None else outbound_points
     if flight_points:
@@ -417,9 +506,8 @@ def profile_center(profile, time_ms):
     return centers[index] + (centers[min(index+1,len(centers)-1)]-centers[index])*(frame-index)
 
 
-def export_profile_filter(candidate):
-    from .portrait import portrait_filter
-
+def profile_path(candidate):
+    """Sample the actual output timeline, blending simultaneous portrait profiles once."""
     profiles = candidate["portrait_profiles"]
     width, height = profiles[0]["width"], profiles[0]["height"]
     if any((p["width"],p["height"]) != (width,height) for p in profiles):
@@ -433,4 +521,11 @@ def export_profile_filter(candidate):
             active = [min(profiles, key=lambda p: abs(p["event_ms"]-frame_ms))]
         weights = [1 / max(200, abs(p["event_ms"]-frame_ms))**2 for p in active]
         centers.append(sum(weight*profile_center(p,frame_ms) for weight,p in zip(weights,active))/sum(weights))
-    return portrait_filter(centers, width, height)
+    return centers
+
+
+def export_profile_filter(candidate):
+    from .portrait import portrait_filter
+
+    first = candidate["portrait_profiles"][0]
+    return portrait_filter(profile_path(candidate), first["width"], first["height"])

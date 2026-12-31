@@ -31,12 +31,14 @@ from statistics import median
 
 # Motion extraction and the raw detector output are unchanged from v6.
 RIM_DETECTION_CACHE_VERSION = "rim-dense-v6-lateral-review"
-RIM_CHECK_VERSION = "rim-dense-v8-multiple-balls"
+RIM_CHECK_VERSION = "rim-dense-v10-exit-path"
 # Same-frame detection and net-response cues adapted from BHE PR #18.
 DUPLICATE_BALL_RADIUS = 0.3
 MIN_NET_RESPONSE_RATIO = 2.0
 MIN_CAPTURE_OVERLAP = 0.75
 RIM_OPENING_HALF_WIDTH = 0.5
+NET_BOTTOM_Y = 1.0
+MIN_NET_BOTTOM_EDGE_CONF = 0.25
 AUTO_REVIEW_REASON = "auto_rim_check"
 MIN_RIM_WIDTH_PX = 30.0
 CROP_RIM_WIDTHS = 5.0
@@ -53,6 +55,9 @@ MAX_EXIT_OFFSET = 0.7
 MAX_EXIT_REVIEW_MARGIN = 0.15
 MAX_LATERAL_TRACK_GAP = 3
 MAX_LATERAL_TRACK_RISE = 0.15
+MAX_OBSERVED_SIDE_EXIT = 1.05
+MIN_SHALLOW_OPENING_OVERLAP = 2 / 3
+MIN_RECOVERY_BALL_CONF = 0.07
 MIN_HIDDEN_FRAMES = 1
 # Reviewed videos where the net hides the ball: 86% and 95% of central
 # crossings were hidden, 70% for a far camera. A close camera with a thin
@@ -88,11 +93,11 @@ def tight_crop_box(rim, frame_width, frame_height):
     return [x1, y1, x1 + int(side), y1 + int(side)]
 
 
-def _frame_balls(detections, rim):
+def _frame_balls(detections, rim, min_conf=MIN_BALL_CONF):
     width = float(rim["width"])
     balls = []
     for item in detections:
-        if item.get("name") != "ball" or float(item.get("confidence", 0.0)) < MIN_BALL_CONF:
+        if item.get("name") != "ball" or float(item.get("confidence", 0.0)) < min_conf:
             continue
         x1, y1, x2, y2 = item["xyxy"]
         x = ((x1 + x2) / 2 - float(rim["center_x"])) / width
@@ -182,24 +187,69 @@ def _continuation(after, below, tracks):
     return after
 
 
-def _observed_lateral_descent(track, cross_index):
+def _observed_lateral_descent(track, cross_index, *, fps=30.0, require_capture=False):
     """Require a short, well-observed descent to the net bottom on one track."""
     above = track[cross_index]
     last_frame = above["i"]
     lowest_y = above["y"]
     below_rim = 0
+    captured = False
+    max_gap = max(MAX_LATERAL_TRACK_GAP, round(fps * 0.1))
     for point in track[cross_index + 1:]:
         if point["conf"] < STRONG_BALL_CONF:
             continue
-        if point["i"] - last_frame > MAX_LATERAL_TRACK_GAP or point["y"] < lowest_y - MAX_LATERAL_TRACK_RISE:
+        if point["i"] - last_frame > max_gap or point["y"] < lowest_y - MAX_LATERAL_TRACK_RISE:
+            return False
+        if require_capture and point["i"] - above["i"] > fps * 0.45:
             return False
         last_frame = point["i"]
         lowest_y = max(lowest_y, point["y"])
+        if require_capture and 0 <= point["y"] <= 0.55 and 0.05 <= point["radius_x"] <= 0.4:
+            captured |= _opening_overlap(point["x"], point["radius_x"]) >= MIN_SHALLOW_OPENING_OVERLAP
         if point["y"] >= 0.4:
             below_rim += 1
         if point["y"] >= 1.0:
-            return below_rim >= 2
+            return below_rim >= 2 and (captured or not require_capture)
     return False
+
+
+def _weak_net_exit(frames, rim, tracks, fps):
+    """Keep a broken descent reviewable if two actual weak boxes support its exit."""
+    max_gap = max(2, round(fps * 0.1))
+    for track in tracks:
+        above, shallow = track[-2:]
+        if not (
+            above["conf"] >= STRONG_BALL_CONF and shallow["conf"] >= STRONG_BALL_CONF
+            and -0.85 <= above["y"] < 0 <= shallow["y"] <= 0.4
+            and shallow["i"] - above["i"] <= max_gap
+            and 0.05 <= shallow["radius_x"] <= 0.4
+            and abs(shallow["x"]) + shallow["radius_x"] <= RIM_OPENING_HALF_WIDTH
+        ):
+            continue
+        last = shallow
+        observed = 0
+        stop = min(len(frames), shallow["i"] + max(3, round(fps * 0.2)) + 1)
+        for index in range(shallow["i"] + 1, stop):
+            if index - last["i"] > max_gap:
+                break
+            balls = _dedupe_balls([_frame_balls(frames[index], rim, MIN_RECOVERY_BALL_CONF)])[0]
+            nearby = [ball for ball in balls if abs(ball["x"]) <= 1.0 and -0.2 <= ball["y"] <= 1.6]
+            if not nearby:
+                continue
+            if len(nearby) != 1:
+                break
+            ball = nearby[0]
+            if not (
+                ball["y"] > last["y"] + 0.04
+                and abs(ball["x"] - last["x"]) <= 0.25
+                and 0.6 * shallow["radius_x"] <= ball["radius_x"] <= 1.4 * shallow["radius_x"]
+            ):
+                break
+            observed += ball["conf"] < MIN_BALL_CONF
+            if observed >= 2 and ball["y"] >= 0.8:
+                return shallow["i"]
+            last = {**ball, "i": index}
+    return None
 
 
 def _net_exit_during_rise(bottom, rising, tracks):
@@ -225,7 +275,43 @@ def _net_exit_during_rise(bottom, rising, tracks):
     return exits[0] if len(exits) == 1 else []
 
 
-def _track_crossings(track, tracks):
+def _opening_overlap(x, radius):
+    inside = min(RIM_OPENING_HALF_WIDTH, x + radius) - max(-RIM_OPENING_HALF_WIDTH, x - radius)
+    return round(max(0.0, inside / (2 * radius)), 3)
+
+
+def _exit_path_evidence(track, cross_index, x_cross, fps):
+    """Use actual boxes on this track to distinguish a descent from a rim roll out."""
+    cross_frame = track[cross_index]["i"]
+    side = 1 if x_cross >= 0 else -1
+    outside = []
+    near_bottom = []
+    for point in track[cross_index:]:
+        if point["i"] - cross_frame > round(fps * 0.6) or point["y"] > 1.2:
+            break
+        x, y, confidence = point["x"], point["y"], point["conf"]
+        if (abs(x_cross) > RIM_OPENING_HALF_WIDTH and y >= 0.4
+                and side * x > MAX_EXIT_OFFSET and confidence >= STRONG_BALL_CONF):
+            outside.append(point)
+        if (abs(x_cross) <= RIM_OPENING_HALF_WIDTH / 2 and y >= 0.6
+                and abs(x) + point["radius_x"] <= RIM_OPENING_HALF_WIDTH
+                and confidence >= MIN_NET_BOTTOM_EDGE_CONF):
+            near_bottom.append(point)
+    outward_descent = (
+        len(outside) >= 2 and outside[-1]["y"] > outside[0]["y"]
+        and side * outside[-1]["x"] >= side * outside[0]["x"] > abs(x_cross)
+    )
+    # The center of the final visible ball can sit just above the bottom
+    # threshold even though its lower edge is already through the net.
+    bottom_edge = (
+        len(near_bottom) >= 2
+        and near_bottom[-1]["y"] > near_bottom[-2]["y"]
+        and near_bottom[-1]["y"] >= NET_BOTTOM_Y - min(0.1, near_bottom[-1]["radius_x"] / 2)
+    )
+    return outward_descent, bottom_edge
+
+
+def _track_crossings(track, tracks, fps):
     others = [other for other in tracks if other is not track]
     for k in range(len(track) - 1):
         above, below = track[k], track[k + 1]
@@ -255,7 +341,7 @@ def _track_crossings(track, tracks):
             if point["y"] > lowest["y"]:
                 lowest = point
         exits = [point for point in after if point["y"] >= 0.4 and point["i"] - below["i"] <= 20]
-        deep = [point for point in after if point["y"] >= 1.0 and point["i"] - below["i"] <= 30]
+        deep = [point for point in after if point["y"] >= NET_BOTTOM_Y and point["i"] - below["i"] <= 30]
         last_above = max(
             (point["i"] for point in track[:k + 1] if point["y"] < -0.1),
             default=above["i"],
@@ -269,17 +355,14 @@ def _track_crossings(track, tracks):
                  if abs(point["i"] - below["i"]) <= 2
                  and point["conf"] >= STRONG_BALL_CONF
                  and 0.05 <= point.get("radius_x", 0.0) <= 0.4]
-        overlap = None
-        if radii:
-            radius = median(radii)
-            inside = min(RIM_OPENING_HALF_WIDTH, x_cross + radius) - max(-RIM_OPENING_HALF_WIDTH, x_cross - radius)
-            overlap = round(max(0.0, inside / (2 * radius)), 3)
+        overlap = _opening_overlap(x_cross, median(radii)) if radii else None
         seen = {point["i"]: point["conf"] for point in path}
         hidden = sum(
             1 for index in range(last_above + 1, first_below)
             if seen.get(index, 0.0) < STRONG_BALL_CONF
         )
         x_exit = round(exits[0]["x"], 3) if exits else None
+        outward_descent, bottom_edge = _exit_path_evidence(track, k + 1, x_cross, fps)
         yield {
             "x_cross": round(x_cross, 3),
             "entry": entry,
@@ -291,10 +374,22 @@ def _track_crossings(track, tracks):
             "track_points": k + 1 + len(after),
             "track_span": round(max(point["y"] for point in path) - min(point["y"] for point in path), 3),
             "cross_frame": below["i"],
+            "crossing_anchors": [
+                [point["i"], point["x"], point["y"]] for point in (above, below)
+            ] if (abs(x_cross) <= RIM_OPENING_HALF_WIDTH
+                  and below["i"] - above["i"] <= max(3, round(fps * 0.1))
+                  and min(above["conf"], below["conf"]) >= STRONG_BALL_CONF) else None,
             "opening_overlap": overlap,
+            "outward_descent": outward_descent,
+            "net_bottom_edge": bottom_edge,
             "observed_lateral_descent": bool(
                 x_exit is not None and deep and MAX_EXIT_OFFSET < abs(x_exit) <= MAX_EXIT_OFFSET + MAX_EXIT_REVIEW_MARGIN
-                and overlap == 1.0 and _observed_lateral_descent(track, k)
+                and overlap == 1.0 and _observed_lateral_descent(track, k, fps=fps)
+            ),
+            "captured_side_descent": bool(
+                x_exit is not None and MAX_EXIT_OFFSET + MAX_EXIT_REVIEW_MARGIN < abs(x_exit) <= MAX_OBSERVED_SIDE_EXIT
+                and deep and overlap == 1.0 and above["conf"] >= STRONG_BALL_CONF
+                and _observed_lateral_descent(track, k, fps=fps, require_capture=True)
             ),
         }
 
@@ -333,6 +428,13 @@ def _rank(crossing):
     # ball (rim rollers often split into several fragments).
     order = ["no_entry", "off_center", "no_exit", "exit_off_center", "rebound", "not_occluded", None]
     return (-order.index(rejection_reason(crossing)), abs(crossing["x_cross"]))
+
+
+def _best_crossing(tracks, fps):
+    return min(
+        (crossing for track in tracks for crossing in _track_crossings(track, tracks, fps)),
+        key=_rank, default=None,
+    )
 
 
 def skipped_result(reason, rim_width=None):
@@ -380,7 +482,17 @@ def _local_net_response_ratio(series, cross_frame):
     return round((push - baseline) / max(baseline, 0.05), 3)
 
 
-def assess_rim_crossing(frames, rim, net_motion_series=None):
+def _net_response(series, crossing):
+    if not crossing or not series:
+        return None, None, None
+    frame = crossing["cross_frame"]
+    motion = net_motion_score(series, frame)
+    before = [value for value in series[max(1, frame - 24):frame - 5] if value is not None]
+    response = motion / max(median(before), 0.05) if motion is not None and before else None
+    return motion, response, _local_net_response_ratio(series, frame)
+
+
+def assess_rim_crossing(frames, rim, net_motion_series=None, *, fps=30.0):
     """Judge one candidate from per-frame detections in source coordinates.
 
     ``frames`` is the ordered list of consecutive source frames; each item is
@@ -392,25 +504,53 @@ def assess_rim_crossing(frames, rim, net_motion_series=None):
         return skipped_result("small_rim", rim_width)
     if not frames:
         return skipped_result("no_frames", rim_width)
-    frames_balls = _drop_static(_dedupe_balls([_frame_balls(detections, rim) for detections in frames]))
-    tracks = _build_tracks(frames_balls)
-    crossings = [crossing for track in tracks for crossing in _track_crossings(track, tracks)]
-    best = min(crossings, key=_rank) if crossings else None
+    frames_balls = _dedupe_balls([_frame_balls(detections, rim) for detections in frames])
+    filtered = _drop_static(frames_balls)
+    tracks = _build_tracks(filtered)
+    approached = _ball_approached(tracks)
+    best = _best_crossing(tracks, fps)
     reason = rejection_reason(best)
-    motion = net_motion_score(net_motion_series, best["cross_frame"]) if best and net_motion_series else None
-    before = [value for value in (net_motion_series or [])[max(1, best["cross_frame"] - 24):best["cross_frame"] - 5] if value is not None] if best else []
-    response = motion / max(median(before), 0.05) if motion is not None and before else None
+    motion, response, local_response = _net_response(net_motion_series, best)
+    recovery = None
+    if (reason == "no_exit" and best["net_bottom_edge"] and not best["rebound"]
+            and approached and response is not None and local_response is not None
+            and min(response, local_response) > 0
+            and max(response, local_response) >= MIN_NET_RESPONSE_RATIO):
+        reason, recovery = None, "observed_net_bottom_edge"
+
+    # Six dense frames are 0.12 seconds at 50 fps. Retry only missing entry
+    # evidence with the original 0.2-second duration and require a central
+    # crossing, a central exit and a new net push before changing the verdict.
+    static_frames = round(fps * 0.2)
+    if (reason in ("no_crossing", "no_entry") and static_frames > 6 and net_motion_series
+            and any(len(before) != len(after) for before, after in zip(frames_balls, filtered))):
+        retry_tracks = _build_tracks(_drop_static(frames_balls, min_frames=static_frames))
+        retry = _best_crossing(retry_tracks, fps)
+        if (rejection_reason(retry) is None and abs(retry["x_cross"]) <= RIM_OPENING_HALF_WIDTH / 2
+                and abs(retry["x_exit"]) <= RIM_OPENING_HALF_WIDTH):
+            retry_motion, retry_response, retry_local = _net_response(net_motion_series, retry)
+            if (retry_response is not None and retry_local is not None
+                    and min(retry_response, retry_local) >= MIN_NET_RESPONSE_RATIO):
+                best, tracks = retry, retry_tracks
+                approached = _ball_approached(tracks)
+                motion, response, local_response = retry_motion, retry_response, retry_local
+                reason, recovery = None, "observed_slow_approach"
+
+    weak_cross = _weak_net_exit(frames, rim, tracks, fps) if reason in UNSEEN_REASONS else None
+    weak_motion = _local_net_response_ratio(net_motion_series or [], weak_cross) if weak_cross is not None else None
+    recovered_weak_exit = weak_motion is not None and weak_motion >= MIN_NET_RESPONSE_RATIO
     return {
         "version": RIM_CHECK_VERSION,
-        "status": "made" if reason is None else "rejected",
-        "reason": reason,
+        "status": "unsure" if recovered_weak_exit else "made" if reason is None else "rejected",
+        "reason": "weak_net_exit" if recovered_weak_exit else reason,
         "rim_width_px": round(rim_width, 2),
         "frames": len(frames),
-        "ball_approached": _ball_approached(tracks),
+        "ball_approached": approached,
         **(best or {}),
+        **({"recovery": recovery} if recovery else {}),
         "net_motion": motion,
         "net_response_ratio": round(response, 3) if response is not None else None,
-        "net_local_response_ratio": _local_net_response_ratio(net_motion_series, best["cross_frame"]) if best and net_motion_series else None,
+        "net_local_response_ratio": local_response,
     }
 
 
@@ -465,6 +605,7 @@ def apply_video_occlusion(results):
     central = [
         result for result in results
         if result.get("status") in ("made", "rejected") and result.get("reason") in (None, "not_occluded")
+        and not result.get("recovery")
     ]
     share = sum(1 for result in central if result["reason"] is None) / len(central) if central else None
     use_rule = len(central) < MIN_OCCLUSION_SAMPLES or share >= MIN_OCCLUDED_SHARE
@@ -488,7 +629,7 @@ def apply_video_occlusion(results):
             and result.get("track_points", 0) >= MIN_OFF_CENTER_TRACK_POINTS
         )
         if captured_lateral_exit:
-            if result.get("observed_lateral_descent"):
+            if result.get("observed_lateral_descent") or result.get("captured_side_descent"):
                 result.update(status="made", reason=None, net_lateral_capture=True)
             else:
                 result.update(status="unsure", reason="net_lateral_capture", net_lateral_capture=True)
@@ -506,5 +647,7 @@ def apply_video_occlusion(results):
             else:
                 still = motion < MIN_NET_MOTION
                 result.update(status="rejected" if still else "made", reason="net_still" if still else None)
+        if result["status"] == "made" and result.get("outward_descent"):
+            result.update(status="unsure", reason="outward_descent")
         judged.append(result)
     return judged

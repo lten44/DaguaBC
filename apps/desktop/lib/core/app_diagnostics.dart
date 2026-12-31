@@ -192,6 +192,11 @@ Future<void> openLoggedMedia(Player player, String where, String path) async {
   final dot = path.lastIndexOf('.');
   final ext = dot < 0 ? '?' : path.substring(dot + 1).toLowerCase();
   try {
+    // Local files are seekable. Keep mpv's memory buffer without a disk cache.
+    final native = player.platform;
+    if (Platform.isWindows && native is NativePlayer) {
+      await native.setProperty('cache-on-disk', 'no');
+    }
     await player.open(Media(Uri.file(path).toString()), play: false);
     appLog('info', 'player', '$where 打开视频 ext=$ext 用时 ${watch.elapsedMilliseconds}ms');
   } catch (error) {

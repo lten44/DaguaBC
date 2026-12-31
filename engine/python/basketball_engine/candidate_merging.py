@@ -18,10 +18,11 @@ def ensure_merge_schema(connection):
     connection.execute('CREATE INDEX IF NOT EXISTS idx_merge_member_candidate ON candidate_merge_members(candidate_id)')
 
 
-def merge_nearby(connection, video_id, protected_ids=()):
+def merge_nearby(connection, video_id, protected_ids=(), *, preserve_distinct_crossings=False):
     rows = [dict(row) for row in connection.execute(f'''SELECT c.*,
         COALESCE(r.status,'pending') AS review_status, r.reason AS review_reason, r.player_id,
-        CASE WHEN json_valid(c.evidence_json) THEN json_extract(c.evidence_json,'$.rim_check.status') END AS rim_status
+        CASE WHEN json_valid(c.evidence_json) THEN json_extract(c.evidence_json,'$.rim_check.status') END AS rim_status,
+        CASE WHEN json_valid(c.evidence_json) THEN json_extract(c.evidence_json,'$.rim_check.source_crossing_ms') END AS crossing_ms
         FROM candidates c
         LEFT JOIN candidate_reviews r ON r.candidate_id=c.id
         WHERE c.video_id=? AND {VISIBLE_CANDIDATE} ORDER BY c.roi_id,c.event_time_ms,c.id''', (video_id,))]
@@ -39,8 +40,14 @@ def merge_nearby(connection, video_id, protected_ids=()):
     rows.sort(key=lambda row: (row['roi_id'] or '',row['_auto_excluded'],row['_min'],row['id']))
     groups = []
     for row in rows:
+        group = groups[-1] if groups else []
+        conflicts = preserve_distinct_crossings and row["crossing_ms"] is not None and any(
+            item["crossing_ms"] is not None and abs(item["crossing_ms"] - row["crossing_ms"]) > 250
+            for item in group
+        )
         if (not groups or row['roi_id'] != groups[-1][0]['roi_id']
                 or row['_auto_excluded'] != groups[-1][0]['_auto_excluded']
+                or conflicts
                 or max(row['_max'], max(item['_max'] for item in groups[-1])) - groups[-1][0]['_min'] > 5000
                 or not any(row['review_start_ms'] < item['review_end_ms']
                            and row['review_end_ms'] > item['review_start_ms'] for item in groups[-1])):

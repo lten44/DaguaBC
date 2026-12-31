@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/app_log.dart';
 import '../core/engine_client.dart';
 import '../core/engine_session.dart';
+import '../core/inherited_workspace.dart';
 import '../core/project_session.dart';
 
 /// 单进程内共享的 EngineClient。Provider dispose 时关闭子进程。
@@ -163,7 +164,8 @@ class EngineBootstrapNotifier extends Notifier<AsyncValue<bool>> {
     state = const AsyncValue<bool>.loading();
     state = await AsyncValue.guard(() async {
       final env = Platform.environment;
-      final runtimeRoot = runtimeRootOverride ??
+      final inherited = InheritedWorkspace.current;
+      final runtimeRoot = inherited?.runtime ?? runtimeRootOverride ??
           findRuntimeRoot(
             env: env,
             resolvedExecutable: Platform.resolvedExecutable,
@@ -174,8 +176,9 @@ class EngineBootstrapNotifier extends Notifier<AsyncValue<bool>> {
           '未找到本地 Engine 运行目录。开发环境请从项目根目录启动，正式版本请先完成运行时打包。',
         );
       }
-      final pythonPath = pythonExecutableOverride ??
-          findPython(runtimeRoot, env: env);
+      final pythonPath = inherited == null
+          ? pythonExecutableOverride ?? findPython(runtimeRoot, env: env)
+          : '$runtimeRoot/python/python.exe';
       final runtimeBin = Directory('$runtimeRoot/bin').existsSync()
           ? '$runtimeRoot/bin'
           : null;

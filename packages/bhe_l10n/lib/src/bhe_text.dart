@@ -1602,17 +1602,15 @@ const _englishText = <String, String>{
   '慢放特写回放': 'Slow-motion close-up replay',
   '片段播完后，重播入框前后约 0.8 秒的画面：放慢一倍，取景框住篮筐和球的飞行路线，方便看清球进没进。每个进球多约 1.6 秒。':
       'After each clip, replays about 0.8 s around the goal at half speed, framed on the hoop and the ball path so you can see whether it went in. Adds about 1.6 s per goal.',
-  '比赛数据': 'Game stats',
+  '剪辑统计': 'Clip statistics',
   '按当前审核结果统计': 'Based on the current review',
-  '进球（保留）': 'Made (kept)',
   '其中未审核': 'Not reviewed yet',
   '你排除的': 'Excluded by you',
-  '复核判定没进': 'Rim check: missed',
-  '命中率（估算）': 'Hit rate (estimate)',
-  '保留的进球 ÷ 全部疑似片段。疑似片段里也有不是投篮的，没碰到篮筐的投篮也不在里面，只是粗略估算。':
-      'Kept goals ÷ all suspected clips. Some suspected clips are not shots, and shots that never reach the rim are missing, so this is only a rough estimate.',
-  '每人进球': 'Made shots per player',
-  '进球时间分布': 'Made shots over time',
+  '候选片段保留率': 'Candidate clips kept',
+  '保留片段包含未审核的候选。缺少完整出手记录，无法计算投篮命中率。':
+      'Kept clips include unreviewed candidates. Shooting percentage requires a complete record of attempts.',
+  '每人保留片段': 'Kept clips by player',
+  '保留片段时间分布': 'Kept clips over time',
   '源视频找不到，请到导入页重新定位视频': 'The source video cannot be found. Relink it on the import page.',
   '视频横竖方向已修正，篮筐和候选需要重新确认并分析': 'The video orientation was corrected. Re-confirm the hoop and candidates, then analyse again.',
   '现在有分析或导出在进行，等它完成再安装，安装时 BHE 会被关闭。':

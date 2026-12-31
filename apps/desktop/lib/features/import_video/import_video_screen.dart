@@ -20,6 +20,7 @@ import '../../providers/onboarding_provider.dart';
 import '../../components/cs_card.dart';
 import '../../components/cs_empty_state.dart';
 import '../../core/engine_session.dart';
+import '../../core/inherited_workspace.dart';
 import '../../core/roi_geometry.dart';
 import '../../core/video_orientation.dart';
 import '../../core/video_segments.dart';
@@ -952,6 +953,8 @@ class _ImportVideoScreenState extends ConsumerState<ImportVideoScreen> {
     final theme = Theme.of(context);
     final l10n = Localizations.of<BheLocalizations>(context, BheLocalizations);
     final hasVideo = state.video != null;
+    final needsOriginal = InheritedWorkspace.current != null && hasVideo &&
+        (state.videoPath == null || state.videoPath!.isEmpty);
     final busy =
         state.busy || state.analysisRunning || state.exportRunning || _applying;
     final steps = <_ImportStep>[
@@ -1025,7 +1028,9 @@ class _ImportVideoScreenState extends ConsumerState<ImportVideoScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              hasVideo
+                              needsOriginal
+                                  ? InheritedWorkspace.restoreHint(state.video!['source_path'].toString())
+                                  : hasVideo
                                   ? (l10n?.confirmProjectSteps ??
                                         '按步骤确认视频、分析范围和篮筐检测区域，最后再开始分析。')
                                   : (l10n?.chooseVideoLastStep ??
@@ -1037,7 +1042,7 @@ class _ImportVideoScreenState extends ConsumerState<ImportVideoScreen> {
                           ],
                         ),
                       ),
-                      if (hasVideo &&
+                      if (hasVideo && !needsOriginal &&
                           (!state.multiVideo ||
                               state.videoPath == null ||
                               state.videoPath!.isEmpty))
@@ -1408,6 +1413,14 @@ KeyedSubtree(
   }
 
   Widget _buildStep(BuildContext context, ProjectState state, bool busy) {
+    if (InheritedWorkspace.current != null && state.video != null &&
+        (state.videoPath == null || state.videoPath!.isEmpty) &&
+        (!state.multiVideo || _step != 0)) {
+      return const CsEmptyState(
+        icon: Icons.video_file_outlined,
+        title: '原片缺失，人工标注已保留',
+      );
+    }
     switch (_step) {
       case 0:
         if (state.multiVideo) {
@@ -4948,7 +4961,8 @@ class _VideoSegmentList extends StatelessWidget {
                   state: state,
                   active: video['id'] == state.video?['id'],
                   onEdit: busy ? null : () => onEdit(video['id'].toString()),
-                  onRelink: (video['source_exists'] == false) && !busy
+                  onRelink: InheritedWorkspace.current == null &&
+                      (video['source_exists'] == false) && !busy
                       ? onRelink
                       : null,
                   onMoveUp: reorderLocked || index == 0
@@ -5181,7 +5195,9 @@ class _VideoSegmentRow extends StatelessWidget {
                     ),
                     if (missing)
                       Text(
-                        context.bheText('原视频已移动'),
+                        InheritedWorkspace.current == null
+                            ? context.bheText('原视频已移动')
+                            : '请恢复原片至 ${video['source_path']}，勿用压缩版替代',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: c.error,
                         ),

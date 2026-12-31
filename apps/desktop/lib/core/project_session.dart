@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../core/app_log.dart';
@@ -64,14 +65,8 @@ class ProjectSessionScope {
   final String? videoId;
 
   Future<JsonMap> extractPreview({int timeMs = 1000}) {
-    return retryWhileProjectBusy(
-      'extract_preview',
-      () => engine.extractPreview(
-        projectRoot: projectRoot,
-        videoId: _requireVideoId(),
-        timeMs: timeMs,
-      ),
-      isCancelled: isCancelled,
+    return _previewLane(engine, projectRoot).load(
+      engine, projectRoot, _requireVideoId(), timeMs, isCancelled,
     );
   }
 
@@ -251,6 +246,90 @@ List<JsonMap> _mapList(Object? raw) {
       .toList();
 }
 
+// 只有抽帧共用队列。编辑和审核操作不排在封面后面。
+// 同一引擎下，打开工程的快照与审核页可能同时请求同一帧。
+final _previewLanes = Expando<Map<String, _PreviewLane>>();
+
+_PreviewLane _previewLane(EngineSession engine, String root) {
+  final lanes = _previewLanes[engine] ??= {};
+  return lanes.putIfAbsent(root, _PreviewLane.new);
+}
+
+class _PreviewLane {
+  Future<void>? _tail;
+  bool _startingExport = false;
+  final _pending = <(String, int), _PreviewRequest>{};
+
+  Future<JsonMap> load(
+    EngineSession engine,
+    String root,
+    String video,
+    int timeMs,
+    bool Function()? cancelled,
+  ) async {
+    const stale = SessionStateException('预览已失效');
+    if (_startingExport || (cancelled?.call() ?? false)) throw stale;
+    final key = (video, timeMs);
+    final existing = _pending[key];
+    if (existing != null && existing.hasListener) {
+      existing.listeners.add(cancelled);
+      return existing.result.future;
+    }
+    final request = _PreviewRequest();
+    request.listeners.add(cancelled);
+    _pending[key] = request;
+    final previous = _tail;
+    final done = Completer<void>();
+    _tail = done.future;
+    bool expired() => _startingExport || !request.hasListener;
+    Future<JsonMap> run() async {
+      try {
+        if (previous != null) await previous;
+        if (expired()) throw stale;
+        return await retryWhileProjectBusy(
+          'extract_preview',
+          () => engine.extractPreview(
+            projectRoot: root,
+            videoId: video,
+            timeMs: timeMs,
+          ),
+          delays: const [
+            Duration(milliseconds: 80),
+            Duration(milliseconds: 160),
+            Duration(milliseconds: 320),
+          ],
+          isCancelled: expired,
+        );
+      } finally {
+        if (identical(_pending[key], request)) _pending.remove(key);
+        if (_tail == done.future) _tail = null;
+        done.complete();
+      }
+    }
+
+    request.result.complete(run());
+    return request.result.future;
+  }
+
+  Future<JsonMap> startExport(Future<JsonMap> Function() start) async {
+    if (_startingExport) throw const SessionStateException('正在启动导出');
+    _startingExport = true;
+    try {
+      final pending = _tail;
+      if (pending != null) await pending;
+      return await start();
+    } finally {
+      _startingExport = false;
+    }
+  }
+}
+
+class _PreviewRequest {
+  final listeners = <bool Function()?>[];
+  final result = Completer<JsonMap>();
+  bool get hasListener => listeners.any((test) => !(test?.call() ?? false));
+}
+
 class ProjectSession {
   ProjectSession(this.engine);
 
@@ -285,7 +364,9 @@ class ProjectSession {
     if (requireVideo && (videoId == null || videoId.isEmpty)) {
       throw const SessionStateException('当前会话尚未关联视频');
     }
+    final revision = _sessionRevision;
     return ProjectSessionScope(
+      isCancelled: () => _sessionRevision != revision,
       engine: engine,
       projectRoot: root,
       projectId: _projectId,
@@ -440,15 +521,8 @@ class ProjectSession {
     final root = _requireProjectRoot();
     final targetVideoId = videoId ?? _requireVideoId();
     final revision = _sessionRevision;
-    return retryWhileProjectBusy(
-      'extract_preview',
-      () => engine.extractPreview(
-        projectRoot: root,
-        videoId: targetVideoId,
-        timeMs: timeMs,
-      ),
-      // 重试途中切了项目/换了视频就不要再重试旧项目。
-      isCancelled: () => _sessionRevision != revision,
+    return _previewLane(engine, root).load(
+      engine, root, targetVideoId, timeMs, () => _sessionRevision != revision,
     );
   }
 
@@ -760,17 +834,24 @@ class ProjectSession {
     JsonMap? encoding,
     String framing = 'original',
   }) {
-    return engine.startExport(
-      projectRoot: _requireProjectRoot(),
-      mode: mode,
-      outputDir: outputDir,
-      outputPath: outputPath,
-      playerIds: playerIds,
-      includeUnassigned: includeUnassigned,
-      effect: effect,
-      encoding: encoding,
-      framing: framing,
-    );
+    final root = _requireProjectRoot();
+    final revision = _sessionRevision;
+    return _previewLane(engine, root).startExport(() {
+      if (revision != _sessionRevision) {
+        throw const SessionStateException('工程已切换，未开始导出');
+      }
+      return engine.startExport(
+        projectRoot: root,
+        mode: mode,
+        outputDir: outputDir,
+        outputPath: outputPath,
+        playerIds: playerIds,
+        includeUnassigned: includeUnassigned,
+        effect: effect,
+        encoding: encoding,
+        framing: framing,
+      );
+    });
   }
 
   Future<JsonMap> getStatistics() {

@@ -55,6 +55,7 @@ from .request_control import fingerprint, check_cancelled, begin_commit, set_can
 from .storage import ProjectStore, new_id
 from .media_tools import resolve_media_tool
 from .diagnostics import folder_summary, log_diagnostic, video_summary
+from basketball_highlight.ranking import dedupe_candidates
 from basketball_highlight.rim_check import RIM_DETECTION_CACHE_VERSION
 from basketball_highlight.tracking import link_ball_detections
 
@@ -163,6 +164,8 @@ class EngineService:
             "portrait_trial_list": self.portrait_trial_list,
             "portrait_trial_prepare": self.portrait_trial_prepare,
             "portrait_trial_frame": self.portrait_trial_frame,
+            "portrait_trial_track": self.portrait_trial_track,
+            "portrait_trial_preview": self.portrait_trial_preview,
             "portrait_trial_decide": self.portrait_trial_decide,
             "list_exports": self.list_exports,
             "get_statistics": self.get_statistics,
@@ -780,7 +783,7 @@ class EngineService:
             or self._default_model_path(repo_root)
         ).expanduser().resolve()
         if not model_path.is_file():
-            raise ProtocolError("MODEL_LOAD_FAILED", f"模型不存在: {model_path}")
+            raise ProtocolError("MODEL_LOAD_FAILED", "模型缺失，请在 1.0 首页的管理识别模型中选择 bball_model.pt。")
 
         try:
             sample_fps = float(payload.get("sample_fps", 1.0))
@@ -886,7 +889,8 @@ class EngineService:
 
     @staticmethod
     def _default_model_path(repo_root: Path) -> Path:
-        tracked = repo_root / "models" / "bball_model.pt"
+        from .local_weights import basketball_path
+        tracked = basketball_path(repo_root / "models" / "bball_model.pt")
         if tracked.is_file():
             return tracked
         return repo_root / "third_party" / "basketball-shot-detection" / "bball_model.pt"
@@ -1686,7 +1690,7 @@ class EngineService:
             repo_root = Path(__file__).resolve().parents[3]
             model_path = Path(payload.get("model_path") or self._default_model_path(repo_root)).expanduser().resolve()
             if not model_path.is_file():
-                raise ProtocolError("MODEL_LOAD_FAILED", f"模型不存在: {model_path}")
+                raise ProtocolError("MODEL_LOAD_FAILED", "模型缺失，请在 1.0 首页的管理识别模型中选择 bball_model.pt。")
             mode = payload.get("mode", "standard")
             if mode not in {"fast", "standard"}:
                 raise ProtocolError("ANALYSIS_MODE_INVALID", "分析模式必须是 fast 或 standard")
@@ -2008,6 +2012,7 @@ class EngineService:
                         pipeline=pipeline,
                         device=device,
                     )
+                    matches = dedupe_candidates(matches, 2.0, audit=True)
                 for name, count in self._detection_counts(coarse_detections).items():
                     detection_counts[name] = detection_counts.get(name, 0) + count
                 inference_device = self._inference_device(
@@ -2789,6 +2794,7 @@ class EngineService:
                     "clip_files": result["clip_files"],
                     "merged_overlap_count": result["merged_overlap_count"],
                     "overlap_adjusted_count": result.get("overlap_adjusted_count", 0),
+                    **({"player_members": result["player_members"]} if "player_members" in result else {}),
                     **({"encoding": settings.json()} if settings is not None else {}),
                     **({"color_warnings": sorted(color_warnings)} if color_warnings else {}),
                     **({"source_unverified": True} if source_unverified else {}),
@@ -2865,9 +2871,12 @@ class EngineService:
             duplicates = len(candidates) - len(merged)
             candidates = merged
             candidates, adjusted = plan_export_ranges(candidates)
-        groups: Dict[str, list[Dict[str, Any]]] = {}
+        groups: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
         for candidate in candidates:
-            groups.setdefault(str(candidate.get("player_name") or ""), []).append(candidate)
+            key = (("id", str(candidate["player_id"])) if candidate.get("player_id")
+                   else ("legacy", str(candidate.get("player_name") or "")))
+            groups.setdefault(key, []).append(candidate)
+        player_members = []
         work_root = store.root / "artifacts" / "exports" / f"by_player_{int(time.time() * 1000)}"
         output_dir.mkdir(parents=True, exist_ok=True)
         files: list[str] = []
@@ -2879,7 +2888,8 @@ class EngineService:
         sizes = [len(merge_overlapping_candidates(group)) if effect == "none" else len(group) for group in groups.values()]
         done = 0
         try:
-            for index, (name, group) in enumerate(groups.items()):
+            for index, group in enumerate(groups.values()):
+                name = str(group[0].get("player_name") or "")
                 merged = available_output_path(output_dir / f"{safe_file_stem(name) or '未标记'}.mp4")
                 if merged.resolve() in sources:
                     raise ProtocolError(
@@ -2906,6 +2916,11 @@ class EngineService:
                 )
                 files.extend(result["files"])
                 clip_files.extend(result["clip_files"])
+                player_members.append({
+                    "player_id": group[0].get("player_id"),
+                    "candidate_ids": [item["id"] for item in group if item.get("id")],
+                    "files": result["files"],
+                })
                 duration_ms += result["duration_ms"]
                 processing_ms += result["processing_ms"]
                 merged_overlap_count += result["merged_overlap_count"]
@@ -2919,6 +2934,7 @@ class EngineService:
         return {
             "files": files,
             "clip_files": clip_files,
+            "player_members": player_members,
             "duration_ms": duration_ms,
             "merged_overlap_count": merged_overlap_count,
             "overlap_adjusted_count": overlap_adjusted_count,
@@ -2996,6 +3012,7 @@ class EngineService:
                     candidate["review_start_ms"] != candidate["default_start_ms"]
                     or candidate["review_end_ms"] != candidate["default_end_ms"]
                 ),
+                "player_id": candidate.get("player_id"),
                 "player_name": candidate.get("player_name"),
                 "rim": EngineService._candidate_rim(store, candidate),
                 "manual": str(candidate.get("detector_version") or "").startswith("manual"),
@@ -3056,10 +3073,16 @@ class EngineService:
 
     @staticmethod
     def _portrait_subject_centers(plan):
-        from .adapters.shooter_framing import subject_centers
+        from .adapters.shooter_framing import center, follow_person, subject_centers
 
         width = plan["width"]
-        subject = plan["release_index"], {}, plan["subject_x"]*width
+        release = plan["release_index"]
+        shooter_x = plan["subject_x"] * width
+        people = plan.get("people", ())
+        boxes = people[release] if 0 <= release < len(people) else ()
+        matches = [box for box in boxes if abs(center(box)[0] - shooter_x) < 0.01]
+        observations = follow_person(people, release, matches[0], 12) if len(matches) == 1 else {}
+        subject = release, observations, shooter_x
         points = plan.get("outbound_points") if plan.get("outbound_scan_x") == plan["subject_x"] else None
         return subject_centers(plan["base"], width, plan["height"], plan["goal_index"], subject,
                                rim_x=plan["rim_x"], ball_points=plan.get("ball_points", ()),
@@ -3230,6 +3253,80 @@ class EngineService:
                 "top":(height-crop_height)/(2*height), "width":crop_width/width,
                 "height":crop_height/height, "aspect":width/height, "time_ms":ms}
 
+    def portrait_trial_track(self, payload):
+        """Return the saved crop path so the dialog can play the preview in place."""
+        from .adapters.portrait import _crop_size
+
+        store, candidate, source = self._portrait_trial_inputs(payload)
+        path = self._portrait_trial_path(store, candidate, source)
+        if not path.is_file():
+            raise ProtocolError("PORTRAIT_PREPARE_REQUIRED", "请先准备竖屏构图")
+        plan, _ = self._read_portrait_trial(path, candidate)
+        width, height = plan["width"], plan["height"]
+        crop_width, crop_height = _crop_size(width, height)
+        return {
+            "candidate_id": candidate["id"],
+            "status": plan["status"],
+            "start_ms": plan["start_ms"],
+            "end_ms": plan["end_ms"],
+            "event_ms": plan["event_ms"],
+            "release_ms": plan["release_ms"],
+            "width": width,
+            "height": height,
+            "left": (height - crop_height) / (2 * height),
+            "box_width": crop_width / width,
+            "box_height": crop_height / height,
+            "centers": plan["centers"],
+        }
+
+    def portrait_trial_preview(self, payload):
+        from .adapters.export import build_clip_command, run_encoded_ffmpeg, video_codecs
+        from .adapters.shooter_framing import export_profile_filter
+
+        store, candidate, source = self._portrait_trial_inputs(payload)
+        path = self._portrait_trial_path(store, candidate, source)
+        framing = payload.get("framing", "portrait_shooter_trial")
+        if framing not in ("original", "portrait_916", "portrait_shooter_trial"):
+            raise ProtocolError("INVALID_REQUEST", "预览画幅无效")
+        profile = None
+        if framing == "portrait_shooter_trial":
+            if path.is_file():
+                plan, _ = self._read_portrait_trial(path, candidate)
+                profile = export_profile_filter({**candidate, "portrait_profiles": [plan]})
+            elif not payload.get("allow_ball_fallback"):
+                raise ProtocolError("PORTRAIT_PREPARE_REQUIRED", "请先准备竖屏构图")
+        if framing != "original" and profile is None:
+            from .adapters.portrait import PortraitTracker
+
+            root = Path(os.environ.get("BHE_RUNTIME_ROOT") or Path(__file__).resolve().parents[3])
+            cached = path.parent / "preview-ball.mp4"
+            if cached.is_file():
+                return {"path": str(cached)}
+            tracker = PortraitTracker(root / "models" / "bball_model.pt")
+            profile = tracker.track({**candidate, "source_path": str(source)}, check_cancelled)
+            preview = cached
+        else:
+            token = hashlib.sha256((profile or "original").encode("utf-8")).hexdigest()[:16]
+            preview = path.parent / f"preview-{token}.mp4"
+        if not preview.is_file():
+            portrait = framing != "original"
+            def command(codec):
+                return build_clip_command(
+                    source, candidate["review_start_ms"], candidate["review_end_ms"], preview,
+                    video_codec=codec, frame_size=(360, 640) if portrait else (640, 360),
+                    has_audio=False, portrait=profile,
+                )
+
+            def cancelled():
+                try:
+                    check_cancelled()
+                    return False
+                except ProtocolError:
+                    return True
+
+            run_encoded_ffmpeg(command, preview, video_codecs(), cancel_check=cancelled)
+        return {"path": str(preview)}
+
     def portrait_trial_decide(self, payload):
         from .adapters.portrait import SAMPLE_FPS
         from .adapters.shooter_framing import aim_at_point, steady_ball_centers
@@ -3243,7 +3340,15 @@ class EngineService:
         rim_x = plan["rim_x"]
         if payload.get("choice") == "ball":
             centers = steady_ball_centers(base, width, height, goal, rim_x=rim_x)
-            plan.update(status="ball", centers=centers, subject_x=None)
+            # Keep the confirmed shooter so switching back can restore it.
+            plan.update(status="ball", centers=centers)
+        elif payload.get("choice") == "shooter":
+            # Switch back to the already confirmed pick without re-aiming at a
+            # point: re-aiming could retarget a neighbouring player.
+            subject_x = plan.get("subject_x")
+            if type(subject_x) not in (int,float) or not 0 <= subject_x <= 1:
+                raise ProtocolError("INVALID_REQUEST", "这个片段还没有点选球员")
+            plan.update(status="manual", centers=self._portrait_subject_centers(plan))
         elif payload.get("choice") == "manual":
             ms,x,y = (payload.get(key) for key in ("time_ms","x","y"))
             if (type(ms) is not int or not plan["start_ms"] <= ms < plan["end_ms"]

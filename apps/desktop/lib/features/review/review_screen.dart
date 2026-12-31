@@ -10,6 +10,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:bhe_l10n/bhe_l10n.dart';
 import '../../core/app_diagnostics.dart';
+import '../../core/inherited_workspace.dart';
 import '../../core/player_audio_settings.dart';
 
 import '../../components/cs_button.dart';
@@ -77,9 +78,11 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
   final ScrollController _candidateScrollController = ScrollController();
   final List<Future<void> Function()> _previewQueue =
       <Future<void> Function()>[];
-  int _activePreviewLoads = 0;
+  bool _previewActive = false;
+  bool _previewEnabled = false;
+  bool _wasVisible = true;
+  final Set<String> _pendingCovers = {};
   int _replayToken = 0;
-  bool _previewQueueDisposed = false;
   int _previewGeneration = 0;
   String? _previewScopeKey;
 
@@ -146,9 +149,11 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
   void _ensureReviewStarted(String id) {
     if (!_reviewStartedCandidateIds.add(id)) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        unawaited(ref.read(projectProvider.notifier).startReview(id));
+      if (!mounted || !_previewEnabled) {
+        _reviewStartedCandidateIds.remove(id);
+        return;
       }
+      unawaited(ref.read(projectProvider.notifier).startReview(id));
     });
   }
 
@@ -446,7 +451,8 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     // Dialogs and IME composition own their input; review hotkeys must not
     // consume the letters, space or Enter used to select a Chinese name.
-    if (ModalRoute.of(context)?.isCurrent != true ||
+    if (!TickerMode.valuesOf(context).enabled ||
+        ModalRoute.of(context)?.isCurrent != true ||
         FocusManager.instance.primaryFocus?.context?.findAncestorStateOfType<EditableTextState>() != null) {
       return KeyEventResult.ignored;
     }
@@ -715,6 +721,20 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(projectProvider);
     final notifier = ref.read(projectProvider.notifier);
+    // StatefulShellRoute keeps the hidden review branch mounted.
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (visible && !_wasVisible) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _wasVisible && ModalRoute.of(context)?.isCurrent == true &&
+            !_shortcutFocusNode.hasFocus) {
+          _focusReviewShortcuts();
+        }
+      });
+    }
+    _wasVisible = visible;
+    final canPreview = visible && !state.busy && !state.exportRunning;
+    if (_previewEnabled && !canPreview) _invalidatePreviews();
+    _previewEnabled = canPreview;
     _syncPreviewScope(state);
     final allCandidates = _orderedCandidates(state.candidates);
     if (_playerFilter.startsWith('player:') &&
@@ -734,11 +754,11 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     final selected = _selectedCandidate(candidates);
     final selectedId = selected?['id']?.toString();
     final selectedVideoId = selected?['video_id']?.toString();
-    if (state.multiVideo &&
+    if (visible && !state.exportRunning && state.multiVideo &&
         selectedVideoId != null &&
         selectedVideoId != state.video?['id']?.toString()) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) notifier.activateVideo(selectedVideoId);
+        if (mounted && _previewEnabled) notifier.activateVideo(selectedVideoId);
       });
     }
     final job = state.job;
@@ -759,7 +779,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     final playbackPath = showingOriginalVideo
         ? originalVideoPath
         : reviewVideoPath;
-    final reviewLocked = state.busy || state.hydrating;
+    final reviewLocked = !canPreview || state.hydrating;
     if (!reviewLocked && selectedId != null && selectedId.isNotEmpty) {
       _ensureReviewStarted(selectedId);
     }
@@ -775,7 +795,8 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     final content = Focus(
       key: const Key('review-shortcut-focus'),
       focusNode: _shortcutFocusNode,
-      autofocus: true,
+      autofocus: visible,
+      canRequestFocus: visible,
       onKeyEvent: (_, event) => _handleShortcut(
         event,
         candidates: candidates,
@@ -944,8 +965,9 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
                         _setCandidateStatus(id, status),
                     onLoadCover: state.video == null
                         ? null
-                        : (id, timeMs) =>
-                              _loadCandidateCover(notifier, id, timeMs),
+                        : (id, timeMs) => canPreview
+                            ? _loadCandidateCover(notifier, id, timeMs)
+                            : _coverCache['$id:$timeMs'] ?? Future.value(null),
                     onFilterChanged: (value) => _changeFilters(status: value),
                     onPlayerFilterChanged: (value) =>
                         _changeFilters(player: value),
@@ -1181,12 +1203,53 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     int timeMs,
   ) {
     final key = '$candidateId:$timeMs';
-    return _coverCache.putIfAbsent(
-      key,
-      () => _enqueuePreview(
-        () => notifier.loadCandidatePreview(candidateId, timeMs),
-      ),
-    );
+    final cached = _coverCache[key];
+    if (cached != null) return cached;
+    final completer = Completer<String?>();
+    final future = _coverCache[key] = completer.future;
+    _pendingCovers.add(key);
+    final generation = _previewGeneration;
+    bool current() => generation == _previewGeneration &&
+        _candidateRowContexts[candidateId]?.mounted == true;
+    _previewQueue.add(() async {
+      String? path;
+      try {
+        if (current()) {
+          path = await notifier.loadCandidatePreview(candidateId, timeMs);
+        }
+        completer.complete(current() ? path : null);
+      } catch (error, stackTrace) {
+        appLog('warn', 'review', '封面加载失败 $key: $error');
+        if (current()) {
+          completer.completeError(error, stackTrace);
+        } else {
+          completer.complete(null);
+        }
+      } finally {
+        if (identical(_coverCache[key], future)) {
+          _pendingCovers.remove(key);
+          if (!current() || path == null) _coverCache.remove(key);
+        }
+      }
+    });
+    // Wait until the row anchor is mounted before checking visibility.
+    if (!_previewActive && _previewQueue.length == 1) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _drainPreviewQueue());
+    }
+    return future;
+  }
+
+  void _invalidatePreviews() {
+    _previewGeneration++;
+    for (final key in _pendingCovers) {
+      _coverCache.remove(key);
+    }
+    _pendingCovers.clear();
+    final stale = _previewQueue.toList();
+    _previewQueue.clear();
+    for (final request in stale) {
+      unawaited(request()); // resolve obsolete futures without calling the engine
+    }
   }
 
   void _syncPreviewScope(ProjectState state) {
@@ -1197,7 +1260,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
         : '${state.video?['id'] ?? ''}|${state.videoPath ?? ''}';
     if (_previewScopeKey == key) return;
     _previewScopeKey = key;
-    _previewGeneration++;
+    _invalidatePreviews();
     _coverCache.clear();
     _reviewStartedCandidateIds.clear();
     _selectedCandidateId = null;
@@ -1209,56 +1272,20 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     _videoSourceSwitchToken++;
   }
 
-  Future<String?> _enqueuePreview(Future<String?> Function() loader) {
-    if (_previewQueueDisposed) return Future<String?>.value(null);
-    final completer = Completer<String?>();
-    final generation = _previewGeneration;
-    _previewQueue.add(() async {
-      if (_previewQueueDisposed || generation != _previewGeneration) {
-        completer.complete(null);
-        return;
-      }
-      try {
-        final path = await loader();
-        completer.complete(
-          _previewQueueDisposed || generation != _previewGeneration
-              ? null
-              : path,
-        );
-      } catch (error, stackTrace) {
-        if (_previewQueueDisposed || generation != _previewGeneration) {
-          completer.complete(null);
-        } else {
-          completer.completeError(error, stackTrace);
-        }
-      }
-    });
-    _drainPreviewQueue();
-    return completer.future;
-  }
-
   void _drainPreviewQueue() {
-    if (_previewQueueDisposed) {
-      _previewQueue.clear();
-      return;
-    }
-    while (_activePreviewLoads < 2 && _previewQueue.isNotEmpty) {
-      final request = _previewQueue.removeAt(0);
-      _activePreviewLoads++;
-      unawaited(
-        request().whenComplete(() {
-          _activePreviewLoads--;
-          _drainPreviewQueue();
-        }),
-      );
-    }
+    if (_previewActive || !_previewEnabled || _previewQueue.isEmpty) return;
+    final request = _previewQueue.removeAt(0);
+    _previewActive = true;
+    unawaited(request().whenComplete(() {
+      _previewActive = false;
+      _drainPreviewQueue();
+    }));
   }
 
   @override
   void dispose() {
-    _previewQueueDisposed = true;
-    _previewGeneration++;
-    _previewQueue.clear();
+    _previewEnabled = false;
+    _invalidatePreviews();
     _coverCache.clear();
     _candidateScrollController.dispose();
     _shortcutFocusNode.dispose();
@@ -1934,7 +1961,9 @@ class _VideoPaneState extends ConsumerState<_VideoPane> {
         setState(() {
           _ready = false;
           _loading = false;
-          _error = '源视频找不到，请到导入页重新定位视频';
+          _error = InheritedWorkspace.current == null
+              ? '源视频找不到，请到导入页重新定位视频'
+              : '原片缺失，人工标注已保留';
         });
         return;
       }
@@ -2257,6 +2286,8 @@ class _VideoPaneState extends ConsumerState<_VideoPane> {
     final player = _player;
     final controller = _controller;
     final hasVideo = widget.videoPath != null && widget.videoPath!.isNotEmpty;
+    final inheritedMissing = InheritedWorkspace.current != null &&
+        _error == '原片缺失，人工标注已保留';
 
     return Container(
       color: c.surface,
@@ -2286,12 +2317,14 @@ class _VideoPaneState extends ConsumerState<_VideoPane> {
                         title: !hasVideo
                             ? context.bheText('还没有视频')
                             : context.bheText(_error ?? '视频加载失败'),
-                        description: _error == null && hasVideo
+                        description: inheritedMissing
+                            ? InheritedWorkspace.restoreHint(widget.videoPath!)
+                            : _error == null && hasVideo
                             ? context.bheText(
                                 '分析完成后会在这里预览候选片段，点击播放开始',
                               )
                             : null,
-                        action: _error != null && hasVideo
+                        action: !inheritedMissing && _error != null && hasVideo
                             ? CsButton(
                                 label: Text(context.bheText('重新加载视频')),
                                 icon: Icons.refresh,
@@ -7110,6 +7143,7 @@ String? _rimCheckStatus(Map<String, dynamic> candidate) {
     'unsure' => (
       label: const <String, String>{
             'net_lateral_capture': '未确认：球可能被篮网带向侧面，请人工确认',
+            'outward_descent': '未确认：球可能从篮筐外侧落下，请人工确认',
             'no_crossing': '未确认：没看清球是否穿过篮筐，请人工确认',
             'no_entry': '未确认：没看清球是否从篮筐上方落下，请人工确认',
             'no_exit': '未确认：没看清球是否从网底落下，请人工确认',

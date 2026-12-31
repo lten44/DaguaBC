@@ -401,6 +401,10 @@ class PortraitTracker:
     def __init__(self, model_path: Path, *, shooter_model_path=None):
         from basketball_highlight.inference import load_detector, select_device, current_device
 
+        from ..local_weights import basketball_path
+        model_path = basketball_path(model_path)
+        if model_path.name == "bball_model.pt" and not model_path.is_file():
+            raise FileNotFoundError("竖屏跟踪需要篮球模型，请在 1.0 首页管理识别模型中选择 bball_model.pt。")
         select_device("auto", model_path)
         self.model = load_detector(model_path)
         self.device = current_device()

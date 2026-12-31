@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'core/inherited_workspace.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -172,6 +173,7 @@ class _CourtsideAppState extends ConsumerState<CourtsideApp>
         // 灰色 DWM 缩放边框;macOS 保持原生标题栏。
         if (!Platform.isWindows) return wrapped;
         return ExcludeSemantics(
+          excluding: InheritedWorkspace.current == null,
           child: DragToResizeArea(
             resizeEdgeMargin: const EdgeInsets.only(top: 44),
             child: Column(

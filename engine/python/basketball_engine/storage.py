@@ -1097,7 +1097,7 @@ class ProjectStore:
                     ),
                 )
             if merge_close:
-                merge_nearby(connection, video_id, untouched | protected_ids)
+                merge_nearby(connection, video_id, untouched | protected_ids, preserve_distinct_crossings=True)
             if before_commit is not None:
                 before_commit()
 

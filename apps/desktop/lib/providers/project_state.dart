@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/engine_session.dart';
 import '../core/engine_client.dart';
+import '../core/inherited_workspace.dart';
 import '../core/project_session.dart';
 import '../core/roi_geometry.dart';
 import '../core/video_segments.dart';
@@ -44,7 +45,9 @@ const projectNameMaxLength = 60;
   if (missing != null) {
     return (
       title: '找不到文件或文件夹：${missing.group(1)}',
-      description: '视频或项目文件夹可能被移动、改名或删除。请确认它还在原来的位置，必要时到导入页重新定位视频。',
+      description: InheritedWorkspace.current == null
+          ? '视频或项目文件夹可能被移动、改名或删除。请确认它还在原来的位置，必要时到导入页重新定位视频。'
+          : '请将文件恢复至原路径，勿用压缩版替代原片。',
     );
   }
   final denied = RegExp(r'FILE_ACCESS_DENIED: (.+)$').firstMatch(raw);
@@ -783,6 +786,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
     String? videoTypeLabel,
   }) async {
     final root = await getDirectoryPath(
+      initialDirectory: InheritedWorkspace.current?.root,
       confirmButtonText: openProjectButtonLabel ?? '打开项目',
     );
     if (root == null) return false;
@@ -794,6 +798,10 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   Future<bool> relinkCurrentVideo(String path) async {
+    if (InheritedWorkspace.current != null) {
+      _pushNotice('为保留人工标注，继承工程只能使用同指纹原片。请将原片还原到记录中的路径后重新打开。', NoticeSeverity.warning);
+      return false;
+    }
     final video = state.video;
     if (video == null) return false;
     var relinked = false;
@@ -1055,7 +1063,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
             sourcePath.isEmpty ||
             video['source_exists'] == false ||
             !File(sourcePath).existsSync();
-        if (sourceMissing) {
+        if (sourceMissing && InheritedWorkspace.current == null) {
           final replacementFile = await openFile(
             confirmButtonText: relinkVideoButtonLabel ?? '重新定位视频',
             acceptedTypeGroups: [
@@ -1103,7 +1111,9 @@ class ProjectNotifier extends Notifier<ProjectState> {
       // 单段项目缺源视频已有专门的重新定位流程，这里只管多段项目的各段。
       if (openedVideos.length > 1 && missingSegments.isNotEmpty) {
         _pushNotice(
-          '第 ${missingSegments.join('、')} 段的原视频找不到，请在导入页重新定位',
+          InheritedWorkspace.current == null
+              ? '第 ${missingSegments.join('、')} 段的原视频找不到，请在导入页重新定位'
+              : '第 ${missingSegments.join('、')} 段缺失，请按导入页所列路径恢复原片。',
           NoticeSeverity.warning,
         );
       }
@@ -1154,7 +1164,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
       opened = true;
       _reviewHistory.clear();
       if (sourceMissing) {
-        _pushNotice('原始视频已移动，请重新定位后再开始分析或导出。', NoticeSeverity.error);
+        _pushNotice(
+          InheritedWorkspace.current == null
+              ? '原始视频已移动，请重新定位后再开始分析或导出。'
+              : InheritedWorkspace.restoreHint(video?['source_path'].toString() ?? ''),
+          NoticeSeverity.error,
+        );
       } else if (video != null && payload['video'] != null) {
         final originalPath = (payload['video'] as Map?)?['source_path']
             ?.toString();
@@ -1616,7 +1631,9 @@ class ProjectNotifier extends Notifier<ProjectState> {
     }
     if (missingSegments.isNotEmpty) {
       _pushNotice(
-        '第 ${missingSegments.join('、')} 段的原视频找不到，已跳过；请在导入页重新定位后再分析',
+        InheritedWorkspace.current == null
+            ? '第 ${missingSegments.join('、')} 段的原视频找不到，已跳过；请在导入页重新定位后再分析'
+            : '已跳过缺失的第 ${missingSegments.join('、')} 段，请按导入页所列路径恢复原片。',
         NoticeSeverity.warning,
       );
     }
@@ -3239,6 +3256,8 @@ class ProjectNotifier extends Notifier<ProjectState> {
 
   /// 未设置保存位置时，使用环境配置、当前目录或系统视频目录。
   String get _projectsRoot {
+    final inherited = InheritedWorkspace.current;
+    if (inherited != null) return inherited.root;
     final configured = Platform.environment['BHE_PROJECTS_ROOT'];
     if (configured != null && configured.trim().isNotEmpty) return configured;
     final current = state.knownProjectsRoot;
@@ -3255,6 +3274,9 @@ class ProjectNotifier extends Notifier<ProjectState> {
       await _readPreferredProjectsRoot() ?? _projectsRoot;
 
   Future<void> setProjectStorageDirectory(String root) async {
+    if (InheritedWorkspace.current != null) {
+      throw const SessionStateException('旧版工程在继承目录内编辑，不能改用原工程目录。');
+    }
     if (state.busy || state.analysisRunning || state.exportRunning) {
       throw const SessionStateException('请等待当前任务结束后再更改保存位置');
     }

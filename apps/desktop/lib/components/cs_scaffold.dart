@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:bhe_l10n/bhe_l10n.dart';
 
+import '../core/inherited_workspace.dart';
 import '../core/app_log.dart';
 import '../providers/session_provider.dart';
 import '../providers/project_state.dart';
@@ -64,7 +65,7 @@ class _CsScaffoldState extends ConsumerState<CsScaffold> {
                           ? CsSidebarShell.expandedWidth
                           : CsSidebarShell.collapsedWidth) -
                       16,
-                  top: 264,
+                  top: InheritedWorkspace.current == null ? 264 : 316,
                   width: 32,
                   height: 32,
                   child: CsSidebarToggle(
@@ -110,6 +111,7 @@ class CsTopBar extends ConsumerWidget {
       0 => l10n?.navProject ?? '项目',
       1 => l10n?.navImport ?? '导入',
       2 => l10n?.navReview ?? '审核',
+      4 => '个人集锦',
       _ => l10n?.navExport ?? '导出',
     };
     final engineAsync = ref.watch(engineBootstrapProvider);

@@ -21,6 +21,7 @@ from ..diagnostics import log_diagnostic, log_failed_command
 from ..media_tools import resolve_media_tool
 from .hdr import TONEMAP_FILTER, SDR_TAGS
 from .export_settings import ExportSettings
+from .source_cut import SourceCut
 from basketball_highlight.clip_plan import ClipWindow, plan_nonoverlapping_windows
 
 
@@ -428,19 +429,33 @@ def build_clip_command(
     frame_rate: str | None = None,
     settings: ExportSettings | None = None,
     portrait: str | None = None,
+    lossless_audio: bool = False,
+    native_cut: SourceCut | None = None,
 ) -> list[str]:
     if start_ms < 0 or end_ms <= start_ms:
         raise ValueError("INVALID_CLIP_RANGE")
+    if native_cut and ((native_cut.start_ms, native_cut.end_ms) != (start_ms, end_ms) or effect
+                       or frame_rate or (has_audio and not lossless_audio)):
+        raise ValueError("INCOMPATIBLE_SOURCE_CUT")
     duration = (end_ms - start_ms) / 1000
     codec = video_codec or video_codecs()[0]
     codec_options = video_codec_options(codec, settings)
+    # A 10-bit phone recording can otherwise produce High 10 AVC, which
+    # many hardware players cannot open. Convert after any HDR mapping.
+    share_avc = native_cut is not None and (
+        codec.startswith("h264_") or codec in ("libx264", "libopenh264")
+    )
     if effect:
         command = _effect_command(source_video, start_ms, end_ms, output_path, codec_options, frame_size, effect, tonemap, portrait)
         return _with_frame_rate(command, frame_rate)
+    audio_filter = native_cut.audio() if native_cut else "aresample=48000:async=1:first_pts=0,apad"
+    audio_options = (["-af", audio_filter, "-c:a", "alac", "-sample_fmt", "s16p"]
+                     if lossless_audio else ["-c:a", "aac", "-b:a", "128k"])
     command = [
         resolve_media_tool("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", f"{start_ms / 1000:.3f}", "-i", str(source_video),
-        "-t", f"{duration:.3f}",
+        *(native_cut.input() if native_cut else ["-ss", f"{start_ms / 1000:.3f}"]),
+        "-i", str(source_video),
+        *([] if native_cut else ["-t", f"{duration:.3f}"]),
         # Only the first audio track: iPhone spatial audio (APAC) and similar
         # tracks have no decoder here and would abort the whole export.
         # An optional map only skips absent streams; an existing track with
@@ -449,15 +464,20 @@ def build_clip_command(
         *(["-map", "0:a:0?"] if has_audio else ["-an"]),
         *(
             ["-vf", ",".join(filter(None, [
+                native_cut.image() if native_cut else None,
                 TONEMAP_FILTER if tonemap else None,
-                f"setpts=PTS-STARTPTS,{portrait}" if portrait else None,
+                portrait if native_cut else f"setpts=PTS-STARTPTS,{portrait}" if portrait else None,
                 (f"scale={frame_size[0]}:{frame_size[1]}:force_original_aspect_ratio=decrease,"
                  f"pad={frame_size[0]}:{frame_size[1]}:(ow-iw)/2:(oh-ih)/2,setsar=1") if frame_size else None,
-            ]))] if tonemap or frame_size or portrait else []
+                "format=yuv420p" if share_avc else None,
+            ]))] if native_cut or tonemap or frame_size or portrait else []
         ),
+        # With reordered output, a VFR last PTS can equal the declared stream
+        # end and disappear from half-open playback. Input may still have B frames.
+        *(["-fps_mode:v", "passthrough", "-enc_time_base:v", "demux", "-bf", "0"] if native_cut else []),
         *codec_options,
         *(SDR_TAGS if tonemap else []),
-        *(["-c:a", "aac", "-b:a", "128k"] if has_audio else []),
+        *(audio_options if has_audio else []),
         # 开了慢放时，带回放的片段音频是 48kHz 立体声；没有回放的片段也统一成这样才能直接拼接。
         *(["-ar", "48000", "-ac", "2"] if uniform_audio and has_audio else []),
         "-movflags", "+faststart", str(output_path),
@@ -748,7 +768,17 @@ def plan_export_ranges(candidates):
 
 
 def merge_duplicate_events(candidates):
-    """Combine overlapping observations of the same event without changing the project."""
+    """Keep distinct persisted candidates and never merge different player assignments.
+
+    Old ad-hoc clips with no identity retain their historical time heuristic.
+    A media union for a montage is separate from deciding event identity.
+    """
+    def identity(item):
+        player = ("id", item["player_id"]) if item.get("player_id") else ("legacy", item.get("player_name"))
+        if item.get("physical_event_id"):
+            return player, "physical", item["physical_event_id"]
+        return player, "candidate", item.get("id")
+
     groups = []
     for index, candidate in sorted(enumerate(candidates), key=lambda x: (str(x[1]['source_path']), int(x[1]['event_time_ms']))):
         event = int(candidate['event_time_ms'])
@@ -756,7 +786,7 @@ def merge_duplicate_events(candidates):
         for group in reversed(groups):
             first = group[0][1]
             if (first['source_path'] == candidate['source_path'] and
-                first.get('player_id') == candidate.get('player_id') and
+                identity(first) == identity(candidate) and
                 event - int(first['event_time_ms']) <= 5000 and
                 int(candidate['review_start_ms']) < max(int(x[1]['review_end_ms']) for x in group) and
                 int(candidate['review_end_ms']) > min(int(x[1]['review_start_ms']) for x in group)):
@@ -789,6 +819,8 @@ def export_goal_clips(
     effect: str = "none",
     settings: ExportSettings | None = None,
     framing: str = "original",
+    continuous_audio: bool = False,
+    source_cuts: list[SourceCut] | None = None,
 ) -> Dict[str, Any]:
     # Old export checkpoints may still carry the retired layout identifier.
     if framing == "portrait_blur":
@@ -798,6 +830,15 @@ def export_goal_clips(
         raise ValueError("INVALID_EXPORT_FRAMING")
     if mode not in {"separate", "merge"}:
         raise ValueError("INVALID_EXPORT_MODE")
+    if continuous_audio and (mode != "merge" or effect != "none" or
+                             len({str(c["source_path"]) for c in candidates}) != 1 or
+                             not all(c.get("has_audio") for c in candidates)):
+        raise ValueError("CONTINUOUS_AUDIO_REQUIRES_SINGLE_RECORDING")
+    if source_cuts is not None and (mode != "merge" or effect != "none" or
+                                     (settings is not None and (settings.remove_overlap or settings.fps)) or
+                                     len({c["source_path"] for c in candidates}) != 1 or
+                                     any(bool(c.get("has_audio", True)) != continuous_audio for c in candidates)):
+        raise ValueError("INCOMPATIBLE_SOURCE_CUT")
     overlap_adjusted_count = 0
     duplicate_count = 0
     if settings is not None and settings.remove_overlap:
@@ -806,10 +847,13 @@ def export_goal_clips(
         candidates = merged_duplicates
         candidates, overlap_adjusted_count = plan_export_ranges(candidates)
     merged_overlap_count = duplicate_count
-    if mode == "merge" and effect == "none":
+    if mode == "merge" and effect == "none" and source_cuts is None:
         merged = merge_overlapping_candidates(candidates, keep_portrait_events=framing == "portrait_916")
         merged_overlap_count += len(candidates) - len(merged)
         candidates = merged
+    if source_cuts is not None and (len(source_cuts) != len(candidates) or
+                                    any(a.end_ms > b.start_ms for a, b in zip(source_cuts, source_cuts[1:]))):
+        raise ValueError("INVALID_SOURCE_CUT_SEQUENCE")
     started = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     files: list[Path] = []
@@ -863,6 +907,8 @@ def export_goal_clips(
                                 _merge_frame_rate(candidates, candidate) if mode == "merge" else None),
                     **({"settings": settings} if settings is not None else {}),
                     **({"portrait": portrait} if portrait else {}),
+                    **({"lossless_audio": True} if continuous_audio else {}),
+                    **({"native_cut": source_cuts[index-1]} if source_cuts is not None else {}),
                 ),
                 path,
                 codecs,
@@ -887,14 +933,22 @@ def export_goal_clips(
             # 里面若有同名 concat.txt 会被覆盖，用完还要能安全删掉。
             concat_file = output_dir / f".bhe-concat-{uuid4().hex}.txt"
             created_files.append(concat_file)
+            if source_cuts is not None:
+                total_ms = round(sum(s.duration for s in source_cuts)*1000)
             concat_file.write_text(
-                "".join(concat_manifest_entry(path) for path in files),
+                "".join(concat_manifest_entry(path)+(
+                    f"duration {float(source_cuts[i].duration):.9f}\n" if source_cuts is not None else "")
+                    for i, path in enumerate(files)),
                 encoding="utf-8",
             )
             merge_command = [
                 resolve_media_tool("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                "-c", "copy", str(merged_path),
+                # AAC priming must occur only once. Preserve the original video
+                # encoder output, decoding lossless scratch audio on one clock.
+                *(["-c:v", "copy", "-af", "aresample=48000:async=1:first_pts=0",
+                   "-c:a", "aac", "-b:a", "128k"] if continuous_audio else ["-c", "copy"]),
+                str(merged_path),
             ]
             mixed_color = any(c.get("tonemap") for c in candidates) and any(
                 not c.get("tonemap") for c in candidates
@@ -931,6 +985,9 @@ def export_goal_clips(
                 if not _merged_duration_ok(merged_path, total_ms, require_audio=expect_audio):
                     raise OSError("merged duration does not match the clips")
             except (OSError, subprocess.CalledProcessError) as exc:
+                if continuous_audio or source_cuts is not None:
+                    # Falling back to separately primed AAC clips risks a drift at every cut.
+                    raise OSError("音画时间校验失败，请检查此段录像。") from exc
                 log_diagnostic(f"merge copy failed, re-encoding: {exc}")
                 # Separate clips use a common encoder, so stream-copy is the
                 # fast path. Re-encode only when timestamps/codecs prevent a

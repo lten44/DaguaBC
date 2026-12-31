@@ -1,3 +1,6 @@
+from math import hypot
+
+
 def candidate_priority(candidate):
     verdict_rank = {"made": 3, "ambiguous": 2, "missed": 1}.get(
         candidate.get("verdict"),
@@ -33,6 +36,16 @@ def _crossing_span(candidate):
 def candidates_are_same_event(left, right, seconds):
     if abs(float(left["time"]) - float(right["time"])) > seconds:
         return False
+    left_rim = left.get("rim_check") or {}
+    right_rim = right.get("rim_check") or {}
+    left_crossing = left_rim.get("source_crossing")
+    right_crossing = right_rim.get("source_crossing")
+    if left_crossing and right_crossing:
+        tolerance = 0.1 * min(left_rim["rim_width_px"], right_rim["rim_width_px"])
+        return all(
+            frame == other_frame and hypot(x - other_x, y - other_y) <= tolerance
+            for (frame, x, y), (other_frame, other_x, other_y) in zip(left_crossing, right_crossing)
+        )
     # Time proximity (or overlapping highlight windows) is not event identity.
     # Only collapse repeated observations of the very same crossing. Missing
     # or different anchors stay reviewable, including fast consecutive goals.
@@ -50,7 +63,11 @@ def dedupe_candidates(candidates, dedupe_seconds, *, audit=False):
     evidence so the decision can be inspected without rescanning.
     """
     ordered = sorted(candidates, key=lambda item: float(item["time"]))
-    ranked = sorted(ordered, key=candidate_priority, reverse=True)
+    ranked = sorted(
+        ordered,
+        key=lambda item: ((item.get("rim_check") or {}).get("status") == "made", candidate_priority(item)),
+        reverse=True,
+    )
     winners = []
     for candidate in ranked:
         conflicts = [item for item in winners if candidates_are_same_event(item, candidate, dedupe_seconds)]

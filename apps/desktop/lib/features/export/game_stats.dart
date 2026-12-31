@@ -1,8 +1,8 @@
-/// 导出页「比赛数据」用到的统计，只读审核结果，不改任何数据。
+/// 导出页的剪辑统计。审核候选不构成完整的投篮出手记录。
 class GameStats {
   const GameStats({
     required this.candidateCount,
-    required this.madeCount,
+    required this.keptCount,
     required this.unreviewedCount,
     required this.manuallyExcludedCount,
     required this.rimRejectedCount,
@@ -13,24 +13,22 @@ class GameStats {
 
   final int candidateCount;
 
-  /// 保留的片段，也就是导出时会算作进球的片段。
-  final int madeCount;
+  /// 包含未审核但仍在导出选择中的候选。
+  final int keptCount;
   final int unreviewedCount;
   final int manuallyExcludedCount;
 
-  /// 篮筐复核确认没进而自动排除的出手。
+  /// 篮筐检查自动排除的候选。
   final int rimRejectedCount;
 
-  /// 球员 id 和进球数，按进球数从多到少。
+  /// 按球员汇总的保留片段。
   final List<({String id, String name, int index, int count})> playerCounts;
   final int unassignedCount;
   final List<({int? segment, int startMinute, int endMinute, int count})>
   timeBuckets;
 
-  /// 保留的进球 / 全部疑似片段，只是粗略估算：疑似片段里也有不是投篮的，
-  /// 没碰到篮筐的投篮又识别不到。
-  double? get estimatedHitRate =>
-      candidateCount == 0 ? null : madeCount / candidateCount;
+  double? get candidateRetention =>
+      candidateCount == 0 ? null : keptCount / candidateCount;
 }
 
 const _bucketMinutes = 10;
@@ -43,7 +41,7 @@ GameStats computeGameStats(
   List<Map<String, dynamic>> candidates,
   List<Map<String, dynamic>> players,
 ) {
-  var made = 0;
+  var kept = 0;
   var unreviewed = 0;
   var manual = 0;
   var rim = 0;
@@ -59,7 +57,7 @@ GameStats computeGameStats(
       }
       continue;
     }
-    made++;
+    kept++;
     if (candidate['review_status']?.toString() == 'pending') unreviewed++;
     final playerId = candidate['player_id']?.toString();
     if (playerId == null || playerId.isEmpty) {
@@ -84,7 +82,7 @@ GameStats computeGameStats(
           count: count,
         ),
   ]..sort((a, b) => b.count.compareTo(a.count));
-  // 每段从 0 分钟连续列到最后一个有进球的时间段，没进球的段显示 0，避免看起来是连续的。
+  // 每段补齐没有保留片段的时间桶。
   final lastBucket = <int?, int>{};
   for (final key in buckets.keys) {
     final last = lastBucket[key.$1];
@@ -98,7 +96,7 @@ GameStats computeGameStats(
   ];
   return GameStats(
     candidateCount: candidates.length,
-    madeCount: made,
+    keptCount: kept,
     unreviewedCount: unreviewed,
     manuallyExcludedCount: manual,
     rimRejectedCount: rim,

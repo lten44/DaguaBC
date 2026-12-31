@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import json
+import math
 import os
 import subprocess
 import threading
@@ -227,6 +228,11 @@ def apply_rim_checks(
         for match in matches:
             match["rim_check"] = skipped_result("check_failed")
         return
+    source_fps = output.get("fps")
+    has_source_clock = (
+        isinstance(source_fps, (int, float)) and math.isfinite(source_fps) and source_fps > 0
+    )
+    fps = source_fps if has_source_clock else 30.0
     checks = []
     for item, result in zip(inputs, results):
         if not isinstance(result, dict):
@@ -238,10 +244,25 @@ def apply_rim_checks(
                 key: result.get(key) for key in ("version", "status", "reason", "rim_width_px")
             })
             continue
-        checks.append(assess_rim_crossing(frames, item["rim"], result.get("net_motion_series")))
-    for match, check in zip(matches, apply_video_occlusion(checks)):
+        checks.append(assess_rim_crossing(frames, item["rim"], result.get("net_motion_series"), fps=fps))
+    for match, item, result, check in zip(matches, inputs, results, apply_video_occlusion(checks)):
         # Coarse fallbacks are candidates the refine stage did not confirm.
-        match["rim_check"] = keep_unless_seen(check, refined=not match.get("coarse_crossing"))
+        check = keep_unless_seen(check, refined=not match.get("coarse_crossing"))
+        anchors = check.pop("crossing_anchors", None)
+        first_frame = result.get("first_frame") if isinstance(result, dict) else None
+        if has_source_clock and isinstance(first_frame, int) and anchors and check["status"] == "made":
+            # Both candidates must independently select the same source
+            # observations near their own seed, even across cropped windows.
+            crossing_time = (first_frame + check["cross_frame"]) / fps
+            if abs(crossing_time - item["time"]) <= 0.35:
+                rim = item["rim"]
+                check["source_crossing_ms"] = round(crossing_time * 1000)
+                check["source_crossing"] = [
+                    [first_frame + frame, round(rim["center_x"] + x * rim["width"], 2),
+                     round(rim["rim_y"] + y * rim["width"], 2)]
+                    for frame, x, y in anchors
+                ]
+        match["rim_check"] = check
 
 
 def build_rim_check_command(

@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:bhe_l10n/bhe_l10n.dart';
 
+import '../core/inherited_workspace.dart';
 import '../theme/app_colors.dart';
 
 /// 移动/窄窗底栏:`< md(900)` 时由 CsScaffold 渲染。
@@ -21,8 +22,8 @@ class CsBottomNav extends StatelessWidget {
     final c = AppColors.of(context);
     final l10n = Localizations.of<BheLocalizations>(context, BheLocalizations);
     return NavigationBar(
-      selectedIndex: shell.currentIndex,
-      onDestinationSelected: (i) => shell.goBranch(i),
+      selectedIndex: _slot(shell.currentIndex),
+      onDestinationSelected: (i) => shell.goBranch(_slot(i)),
       backgroundColor: c.surface,
       indicatorColor: c.orange.withValues(alpha: 0.16),
       destinations: <NavigationDestination>[
@@ -41,6 +42,12 @@ class CsBottomNav extends StatelessWidget {
           selectedIcon: Icon(LucideIcons.folderCheck, color: c.orange),
           label: l10n?.navReview ?? '审核',
         ),
+        if (InheritedWorkspace.current != null)
+          NavigationDestination(
+            icon: Icon(LucideIcons.play, color: c.textSecondary),
+            selectedIcon: Icon(LucideIcons.play, color: c.orange),
+            label: '个人集锦',
+          ),
         NavigationDestination(
           icon: Icon(LucideIcons.download, color: c.textSecondary),
           selectedIcon: Icon(LucideIcons.download, color: c.orange),
@@ -49,4 +56,7 @@ class CsBottomNav extends StatelessWidget {
       ],
     );
   }
+
+  // Keep the existing export branch at index 3 on both layouts.
+  int _slot(int i) => InheritedWorkspace.current != null && i >= 3 ? 7 - i : i;
 }

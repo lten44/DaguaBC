@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'engine_session.dart';
+import 'inherited_workspace.dart';
 import 'app_log.dart';
 
 class EngineException implements Exception {
@@ -51,13 +52,22 @@ class EngineClient implements EngineTransport {
     if (isRunning) return;
     _disposedIntentionally = false;
     final environment = Map<String, String>.from(Platform.environment);
-    environment['PYTHONPATH'] = enginePythonPath;
+    final localEngine = '${File(Platform.resolvedExecutable).parent.path}/engine/python';
+    final bundled = InheritedWorkspace.current != null &&
+        File('$localEngine/basketball_engine/server.py').existsSync();
+    environment['PYTHONPATH'] = bundled
+        ? '$localEngine${Platform.isWindows ? ";" : ":"}$enginePythonPath'
+        : enginePythonPath;
+    if (bundled) log('使用随版本发布的审核引擎 $localEngine');
     environment['PYTHONIOENCODING'] = 'utf-8';
     // Keep the packaged runtime read-only; generated files block safe updates.
     if (Platform.isWindows) environment['PYTHONDONTWRITEBYTECODE'] = '1';
     // 让 Engine 内部的 Python 代码能稳定定位 runtime/bin 下的媒体工具，
     // 不依赖 macOS 从 Finder 启动 App 时不完整的 PATH。
     environment['BHE_RUNTIME_ROOT'] = workingDirectory;
+    if (InheritedWorkspace.current case final workspace?) {
+      environment['BHE_PORTRAIT_TRIAL_ROOT'] = workspace.root;
+    }
     if (extraPath != null && extraPath.isNotEmpty) {
       final existingPath = environment['PATH'];
       environment['PATH'] = [
@@ -117,6 +127,32 @@ class EngineClient implements EngineTransport {
   ) async {
     if (!isRunning) {
       throw const EngineException('ENGINE_NOT_RUNNING', 'Engine 尚未启动');
+    }
+    final inherited = InheritedWorkspace.current;
+    if (inherited != null && command == 'relink_video') {
+      throw const EngineException('RELINK_BLOCKED', '请恢复同指纹原片，避免覆盖继承的人工标注。');
+    }
+    if (inherited != null && !inherited.permits(command, payload)) {
+      throw EngineException('PROJECT_OUTSIDE_WORKSPACE',
+        '请选择继承目录中的工程，旧版原件不会被改动。\n${inherited.root}');
+    }
+    if (inherited != null && command == 'open_project') {
+      final root = payload['project_root'];
+      final summary = await request('list_recent_projects', {
+        'roots': [root],
+      });
+      final projects = (summary['projects'] as List).cast<Map>();
+      final videos = projects
+          .where((p) => p['project_root'] == root)
+          .firstOrNull?['videos'];
+      if (videos is! List) {
+        throw const EngineException('SOURCE_CHECK_FAILED', '无法核对原片记录，未打开工程。');
+      }
+      final changed = await inherited.changedSource(videos);
+      if (changed != null) {
+        throw EngineException('VIDEO_SOURCE_CHANGED',
+          '文件大小或修改时间与原片不符，未打开工程。\n${InheritedWorkspace.restoreHint(changed)}');
+      }
     }
     final requestId = 'dart-${++_requestSequence}';
     final startedAt = Stopwatch()..start();

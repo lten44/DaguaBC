@@ -11,14 +11,32 @@ import 'core/app_diagnostics.dart';
 import 'core/player_audio_settings.dart';
 import 'core/app_errors.dart';
 import 'core/threaded_file_selector.dart';
+import 'core/inherited_workspace.dart';
 import 'providers/session_provider.dart';
 import 'providers/theme_provider.dart';
 import 'theme/app_colors.dart';
 
-void main() => runWithAppErrorLogging(_startApp);
+void main() => runWithAppErrorLogging(() => _startApp(inherited: false));
 
-Future<void> _startApp() async {
+void startInheritedEditor() =>
+    runWithAppErrorLogging(() => _startApp(inherited: true));
+
+Future<void> _startApp({required bool inherited}) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (inherited) {
+    try {
+      await (await InheritedWorkspace.locate()).activate();
+    } catch (error) {
+      runApp(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(child: SelectableText('旧版工程未打开，未写入原工程。\n$error')),
+          ),
+        ),
+      );
+      return;
+    }
+  }
   AppDiagnostics.start();
   // Windows 的文件对话框在专用 STA 线程上打开,shell 卡死(如半死的映射
   // 网络盘)时界面保持可操作;测试与 macOS 沿用默认实现。
@@ -40,6 +58,7 @@ Future<void> _startApp() async {
       ? lightAppColors
       : darkAppColors;
   await windowManager.ensureInitialized();
+  if (inherited) await windowManager.setTitle('DaguaBC 1.0 · 历史工程');
   final windowOptions = WindowOptions(
     size: const Size(1440, 900),
     minimumSize: const Size(1180, 720),

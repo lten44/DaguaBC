@@ -31,7 +31,12 @@ final exportDialogLogProvider = Provider<void Function(String, String, String)>(
 /// 数据来自 [projectProvider];导出走 `ProjectNotifier.export(mode:)`,
 /// 返回审核用 `context.go('/review')`。
 class ExportScreen extends ConsumerStatefulWidget {
-  const ExportScreen({super.key});
+  static const teamEncoding = <String, dynamic>{
+    'codec': 'h264', 'bitrate_mbps': 8.0, 'max_height': 1080,
+    'fps': 0, 'hardware': true, 'remove_overlap': true,
+  };
+  const ExportScreen({super.key, this.team = false});
+  final bool team;
 
   @override
   ConsumerState<ExportScreen> createState() => _ExportScreenState();
@@ -67,6 +72,22 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
   @override
   void initState() {
     super.initState();
+    if (widget.team) {
+      const defaults = ExportScreen.teamEncoding;
+      _codec = defaults['codec'] as String;
+      _bitrate = defaults['bitrate_mbps'] as double;
+      _maxHeight = defaults['max_height'] as int;
+      _fps = defaults['fps'] as int;
+      _hardware = defaults['hardware'] as bool;
+      _removeOverlap = defaults['remove_overlap'] as bool;
+      final state = ref.read(projectProvider);
+      _syncPlayerFilter(state);
+      _mode = 'merge_by_player';
+      _playerFilterActive = true;
+      _includeUnassigned = false;
+      _selectedPlayerIds.addAll(state.players.map((p) => p['id'] as String));
+      return;
+    }
     SharedPreferences.getInstance().then((prefs) {
       final saved = prefs.getString(_effectKey);
       if (mounted && saved != null && saved != _effect && _kEffects.contains(saved)) {
@@ -357,7 +378,12 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
                   selected: _framing == option.key,
                   onSelected: busy
                       ? null
-                      : (_) => setState(() => _framing = option.key),
+                      : (_) {
+                          setState(() => _framing = option.key);
+                          if (_playerFilterActive && includedCount > 0) {
+                            _openHighlightPreview(notifier);
+                          }
+                        },
                 ),
             ],
           ),
@@ -478,6 +504,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
           runSpacing: Spacing.sm,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
+            CsButton(
+              key: const Key('export-preview'),
+              label: Text(context.bheText('预览集锦')),
+              icon: LucideIcons.play,
+              variant: CsButtonVariant.secondary,
+              onPressed: includedCount > 0 && !busy ? () => _openHighlightPreview(notifier) : null,
+            ),
             KeyedSubtree(
               key: _guideStartKey,
               child: CsButton(
@@ -674,6 +707,25 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
     }).toList();
   }
 
+  Future<void> _openHighlightPreview(ProjectNotifier notifier) async {
+    final framing = _framing;
+    final playerIds = _playerFilterActive ? _selectedPlayerIds.toList() : null;
+    final includeUnassigned = _playerFilterActive ? _includeUnassigned : null;
+    final session = ref.read(projectSessionProvider).snapshot();
+    await notifier.flushReviewQueue();
+    if (!mounted || ref.read(projectSessionProvider).projectRoot != session.projectRoot) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => PortraitTrialDialog(
+        engine: session.engine,
+        projectRoot: session.projectRoot,
+        playerIds: playerIds,
+        includeUnassigned: includeUnassigned,
+        previewFraming: framing,
+      ),
+    );
+  }
+
   Future<void> _chooseOutput(
     ProjectNotifier notifier, {
     required String mode,
@@ -819,7 +871,7 @@ class _GameStatsSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
     final theme = Theme.of(context);
-    final hitRate = stats.estimatedHitRate;
+    final retention = stats.candidateRetention;
     final playerRows = [
       for (final item in stats.playerCounts)
         (label: item.name, count: item.count, color: c.player(item.index)),
@@ -843,7 +895,7 @@ class _GameStatsSection extends StatelessWidget {
         ),
     ];
     return _ExportSection(
-      title: context.bheText('比赛数据'),
+      title: context.bheText('剪辑统计'),
       hint: context.bheText('按当前审核结果统计'),
       child: Column(
         key: const Key('export-game-stats'),
@@ -859,8 +911,8 @@ class _GameStatsSection extends StatelessWidget {
               ),
               Expanded(
                 child: _ExportStat(
-                  label: context.bheText('进球（保留）'),
-                  value: '${stats.madeCount}',
+                  label: context.bheText('保留片段'),
+                  value: '${stats.keptCount}',
                 ),
               ),
               Expanded(
@@ -877,7 +929,7 @@ class _GameStatsSection extends StatelessWidget {
               ),
               Expanded(
                 child: _ExportStat(
-                  label: context.bheText('复核判定没进'),
+                  label: context.bheText('自动排除'),
                   value: '${stats.rimRejectedCount}',
                 ),
               ),
@@ -885,25 +937,25 @@ class _GameStatsSection extends StatelessWidget {
           ),
           const SizedBox(height: Spacing.md),
           _ExportStat(
-            label: context.bheText('命中率（估算）'),
-            value: hitRate == null
+            label: context.bheText('候选片段保留率'),
+            value: retention == null
                 ? '—'
-                : '${(hitRate * 100).round()}%  ·  ${stats.madeCount} / ${stats.candidateCount}',
+                : '${(retention * 100).round()}%  ·  ${stats.keptCount} / ${stats.candidateCount}',
           ),
           const SizedBox(height: 4),
           Text(
-            context.bheText('保留的进球 ÷ 全部疑似片段。疑似片段里也有不是投篮的，没碰到篮筐的投篮也不在里面，只是粗略估算。'),
+            context.bheText('保留片段包含未审核的候选。缺少完整出手记录，无法计算投篮命中率。'),
             style: theme.textTheme.labelSmall?.copyWith(color: c.textTertiary),
           ),
           if (playerRows.isNotEmpty) ...[
             const SizedBox(height: Spacing.md),
-            Text(context.bheText('每人进球'), style: theme.textTheme.labelMedium),
+            Text(context.bheText('每人保留片段'), style: theme.textTheme.labelMedium),
             const SizedBox(height: Spacing.xs),
             _CountBars(rows: playerRows),
           ],
           if (timeRows.isNotEmpty) ...[
             const SizedBox(height: Spacing.md),
-            Text(context.bheText('进球时间分布'), style: theme.textTheme.labelMedium),
+            Text(context.bheText('保留片段时间分布'), style: theme.textTheme.labelMedium),
             const SizedBox(height: Spacing.xs),
             _CountBars(rows: timeRows),
           ],

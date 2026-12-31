@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:bhe_l10n/bhe_l10n.dart';
 
+import '../core/inherited_workspace.dart';
 import '../theme/app_colors.dart';
 import '../theme/tokens.dart';
 import '../features/about/about_dialog.dart';
@@ -11,7 +12,7 @@ import '../features/settings/settings_dialog.dart';
 
 /// 桌面侧栏:`≥ md(900)` 时显示；展开/收缩由用户控制，宽度不足时自动使用折叠态。
 ///
-/// 4 CsSidebarItem + 底部设置与关于。导航通过
+/// 继承工程增加个人集锦入口。导航通过
 /// `shell.goBranch(index)` 切换 StatefulNavigationShell 的当前 branch。
 class CsSidebarShell extends StatelessWidget {
   const CsSidebarShell({
@@ -60,6 +61,14 @@ class CsSidebarShell extends StatelessWidget {
             icon: LucideIcons.folderCheck,
             extended: extended,
           ),
+          if (InheritedWorkspace.current != null)
+            _NavItem(
+              shell: shell,
+              index: 4,
+              label: '个人集锦',
+              icon: LucideIcons.play,
+              extended: extended,
+            ),
           _NavItem(
             shell: shell,
             index: 3,

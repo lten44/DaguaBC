@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import traceback
+from collections import Counter
 
 from .diagnostics import environment_summary, log_diagnostic
 from .protocol import ProtocolError, error_response, parse_request, response
@@ -25,9 +26,9 @@ def describe_unexpected_error(exc: Exception) -> tuple[str, str]:
 
 class _RequestWorker:
     """One daemon worker; a blocked OS read must not prevent process exit."""
-    def __init__(self):
+    def __init__(self, name="heavy-request"):
         self._queue = queue.Queue()
-        self._thread = threading.Thread(target=self._run, name="heavy-request", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
     def _run(self):
@@ -62,24 +63,31 @@ def main() -> int:
     # Full-source validation and preview extraction must not block the reader.
     heavy = _RequestWorker()
     slots = threading.BoundedSemaphore(2)  # one running, one queued
+    # Keep managed thumbnails serial (same-frame requests share a temp file),
+    # without consuming the worker or admission budget for opening another game.
+    previews = _RequestWorker("preview-request")
+    preview_slots = threading.BoundedSemaphore(8)
     registry_lock = threading.Lock()
-    projects: dict[str, bool] = {}
+    projects = set()
+    preview_counts = Counter()
     requests = {}
     tickets = {}
     closing = False
     slow_commands = {"link_video", "relink_video", "suggest_roi", "open_project", "extract_preview"}
-    slow_commands.update({"portrait_trial_prepare", "portrait_trial_frame", "portrait_trial_decide"})
+    slow_commands.update({"portrait_trial_prepare", "portrait_trial_frame", "portrait_trial_decide", "portrait_trial_preview"})
     review_commands = {"start_review", "review_candidate", "set_candidate_player", "set_candidates_player"}
-    protected_commands = slow_commands | {
-        "create_project", "delete_project", "start_analysis", "start_export",
-        "reorder_videos", "set_analysis_queue", "set_analysis_range",
-        "save_roi", "delete_player",
+    # Only reader-thread edits that leave sources, proxies and caches intact.
+    preview_compatible = review_commands | {
         "update_clip_range", "update_clip_ranges", "create_manual_candidate",
-        "retry_analysis", "retry_export", "update_project_settings",
-        "set_analysis_mode", "save_workflow_draft", "clear_workflow_draft",
+        "merge_nearby_candidates", "undo_candidate_merge", "delete_player",
+        "set_analysis_queue", "set_analysis_range", "set_analysis_mode", "save_roi",
+        "save_workflow_draft", "clear_workflow_draft", "update_project_settings",
+    }
+    protected_commands = slow_commands | preview_compatible | {
+        "create_project", "delete_project", "start_analysis", "start_export",
+        "reorder_videos", "retry_analysis", "retry_export",
         "set_telemetry_consent", "cleanup_artifacts",
-        "merge_nearby_candidates", "undo_candidate_merge",
-    } | review_commands
+    }
 
     def project_key(payload):
         from pathlib import Path
@@ -95,41 +103,42 @@ def main() -> int:
             with service._job_lock:
                 if key in service._export_projects:
                     raise ProtocolError("PROJECT_BUSY", "项目正在导出，请等待完成或取消")
-        if slow and not slots.acquire(blocking=False):
-            raise ProtocolError("PROJECT_BUSY", "请求队列已满，请稍后重试")
+        managed = command == "extract_preview" and not payload.get("output_path")
+        budget = preview_slots if managed else slots
         with registry_lock:
             if closing:
-                if slow:
-                    slots.release()
                 raise ProtocolError("PROJECT_BUSY", "引擎正在关闭")
-            if key is not None and projects.get(key) and command in review_commands:
-                # A managed preview only writes a cache image. Review writes run
-                # on the reader thread and leave the preview's reservation intact.
-                key = None
-            if (key is not None and key in projects) or (slow and request_id is not None and request_id in requests):
-                if slow:
-                    slots.release()
+            conflicts = key in preview_counts and not managed and command not in preview_compatible
+            if key in projects or conflicts or (slow and request_id is not None and request_id in requests):
                 raise ProtocolError("PROJECT_BUSY", "项目正在读取，请稍后重试")
+            if slow and not budget.acquire(blocking=False):
+                raise ProtocolError("PROJECT_BUSY", "请求队列已满，请稍后重试")
             if key is not None:
-                projects[key] = command == "extract_preview" and not payload.get("output_path")
+                if managed:
+                    preview_counts[key] += 1
+                else:
+                    projects.add(key)
             ticket = {"event": threading.Event(), "committed": False} if slow else None
             if slow:
                 tickets[id(ticket)] = ticket
                 if request_id is not None:
                     requests[request_id] = ticket
-        return key, request_id, ticket
+        return key, request_id, ticket, managed
 
     def release(token, slow):
-        key, request_id, ticket = token
+        key, request_id, ticket, managed = token
         with registry_lock:
-            if key is not None:
-                projects.pop(key)
+            if key is not None and managed:
+                preview_counts[key] -= 1
+                if not preview_counts[key]:
+                    del preview_counts[key]
+            elif key is not None:
+                projects.remove(key)
             if slow:
                 tickets.pop(id(ticket), None)
                 if request_id is not None and requests.get(request_id) is ticket:
                     requests.pop(request_id)
-        if slow:
-            slots.release()
+                (preview_slots if managed else slots).release()
 
     def run_admitted(request, token, slow):
         ticket = token[2]
@@ -141,11 +150,13 @@ def main() -> int:
                 ticket["committed"] = True
         set_commit_callback(begin_commit if ticket else None)
         try:
-            handle_request(request)
+            output = handle_request(request)
         finally:
             set_commit_callback(None)
             set_cancel_event(None)
             release(token, slow)
+        # A client may submit the next command as soon as stdout is flushed.
+        write_output(output)
     threading.Thread(
         target=lambda: log_diagnostic(environment_summary()),
         name="environment-log",
@@ -179,7 +190,7 @@ def main() -> int:
                 output = error_response(request_id, cancelled.code, cancelled.message, cancelled.details)
             else:
                 output = error_response(request_id, *describe_unexpected_error(exc))
-        write_output(output)
+        return output
 
     try:
         for raw_line in sys.stdin:
@@ -202,7 +213,8 @@ def main() -> int:
                 elif command in slow_commands:
                     token = admit(request, True)
                     try:
-                        heavy.submit(run_admitted, request, token, True)
+                        worker = previews if token[3] else heavy
+                        worker.submit(run_admitted, request, token, True)
                     except Exception:
                         release(token, True)
                         raise
@@ -210,7 +222,7 @@ def main() -> int:
                     token = admit(request, False)
                     run_admitted(request, token, False)
                 else:
-                    handle_request(request)
+                    write_output(handle_request(request))
             except ProtocolError as exc:
                 write_output(error_response(request_id, exc.code, exc.message, exc.details))
             except Exception as exc:
@@ -226,6 +238,7 @@ def main() -> int:
             service.shutdown()
         finally:
             heavy.shutdown(timeout=0.5)
+            previews.shutdown(timeout=0.5)
     return 0
 
 
